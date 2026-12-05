@@ -1,0 +1,8 @@
+# Data, models and reference outputs are stored byte for byte:
+# results are compared bit for bit, so line endings must not be converted.
+examples/** -text
+reproduce/** -text
+*.zip binary
+*.pdf binary
+*.exe binary
+*.dll binary
