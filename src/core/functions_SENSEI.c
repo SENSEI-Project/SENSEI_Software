@@ -1,6 +1,7 @@
 #include "functions_SENSEI.h"  // Incluir el archivo de cabecera
 #include "messages_SENSEI.h"   // Como vamos a imprimir mensajes, incluímos también este .h
 #include <stdlib.h>   // getenv
+#include <stdarg.h>   /* [v2a] trazas */
 #include <stdio.h>
 
 // ------------------------------------------------------------------
@@ -8,6 +9,778 @@
 // ------------------------------------------------------------------
 
 int sensei_interactive = -1;
+
+// ------------------------------------------------------------------
+//  [v2a] Trazas de diagnostico (ver functions_SENSEI.h)
+//  Ninguna funcion de este bloque modifica el proyecto de EPANET:
+//  solo EN_getstatistic, EN_getcount, EN_getlinktype, EN_getlinkvalue.
+// ------------------------------------------------------------------
+static FILE* sensei_trace_fp = NULL;
+static int   sensei_trace_state = -1;          // -1 sin resolver, 0 off, 1 on
+static int   sensei_trace_p0 = -1, sensei_trace_p1 = -1;
+static char  sensei_trace_ctx_buf[96] = "-";
+static char  sensei_trace_sub_buf[64] = "-";
+static long  sensei_trace_nsim = 0;
+
+static void sensei_trace_close(void)
+{
+    if (sensei_trace_fp) { fflush(sensei_trace_fp); fclose(sensei_trace_fp); sensei_trace_fp = NULL; }
+}
+
+FILE* sensei_trace(void)
+{
+    if (sensei_trace_state < 0) {
+        sensei_trace_state = 0;
+        const char *dir = getenv("SENSEI_TRACE");
+        if (dir && *dir) {
+            char path[1024];
+            snprintf(path, sizeof path, "%s\\trace_%lu_%lld.txt", dir,
+                     (unsigned long)GetCurrentProcessId(), (long long)time(NULL));
+            sensei_trace_fp = fopen(path, "w");
+            if (sensei_trace_fp) {
+                sensei_trace_state = 1;
+                setvbuf(sensei_trace_fp, NULL, _IOFBF, 1 << 20);
+                const char *pr = getenv("SENSEI_TRACE_PERIODS");
+                if (pr && *pr) {
+                    int a = -1, b = -1;
+                    if (sscanf(pr, "%d-%d", &a, &b) == 2) { sensei_trace_p0 = a; sensei_trace_p1 = b; }
+                    else if (sscanf(pr, "%d", &a) == 1)  { sensei_trace_p0 = a; sensei_trace_p1 = a; }
+                }
+                fprintf(sensei_trace_fp,
+                    "# SENSEI trace v2a\n"
+                    "# periods %d %d   (-1 -1 = todos)\n"
+                    "# SIM    sim period ctx sub\n"
+                    "# STEP   sim time iters relerr maxheaderr maxflowchg | pump_state... | valve_status... | valve_setting...\n"
+                    "# TSTEP  sim tstep\n"
+                    "# THR    sim FM|FMAVG link raw          (0 < |raw| < 0.1; el codigo pone a 0 si |raw| < 0.05)\n"
+                    "# JCOL   period ctx col act nnz maxabs argmax sum sumabs   (sobre las derivadas con |d| > 1e-4)\n"
+                    "# EMITTER period index coef\n",
+                    sensei_trace_p0, sensei_trace_p1);
+                atexit(sensei_trace_close);
+            } else {
+                fprintf(stderr, "[v2a] no se pudo abrir %s\n", path);
+            }
+        }
+    }
+    return (sensei_trace_state == 1) ? sensei_trace_fp : NULL;
+}
+
+/* [v2b] Bandera de EN_initH configurable (SENSEI_INITH); por defecto la de siempre. */
+int sensei_inith_flag(int def)
+{
+    static int flag = -2;
+    if (flag == -2) {
+        const char *e = getenv("SENSEI_INITH");
+        flag = (e && *e) ? atoi(e) : -1;
+        if (flag >= 0) fprintf(stderr, "[v2b] EN_initH con bandera %d (SENSEI_INITH)\n", flag);
+        if (sensei_trace()) fprintf(sensei_trace(), "# v2b SENSEI_INITH %d\n", flag);
+    }
+    return (flag >= 0) ? flag : def;
+}
+
+
+/* [v2c] Estudio del paso de diferencias finitas (SENSEI_FDSTUDY=<periodo>). */
+static FILE* sensei_fd_fp = NULL;
+static int   sensei_fd_period = -2, sensei_fd_calls = 0, sensei_fd_active = 0;
+
+static void sensei_fd_close(void)
+{
+    if (sensei_fd_fp) { fflush(sensei_fd_fp); fclose(sensei_fd_fp); sensei_fd_fp = NULL; }
+}
+
+int sensei_fdstudy_begin(int period)
+{
+    if (sensei_fd_period == -2) {
+        const char *e = getenv("SENSEI_FDSTUDY");
+        sensei_fd_period = (e && *e) ? atoi(e) : -1;
+    }
+    sensei_fd_active = 0;
+    if (sensei_fd_period < 0 || period != sensei_fd_period || sensei_trace() == NULL) return 0;
+    if (++sensei_fd_calls != 1) return 0;
+    if (sensei_fd_fp == NULL) {
+        char path[1024];
+        snprintf(path, sizeof path, "%s\\fdstudy_%lu_%lld.txt", getenv("SENSEI_TRACE"),
+                 (unsigned long)GetCurrentProcessId(), (long long)time(NULL));
+        sensei_fd_fp = fopen(path, "w");
+        if (sensei_fd_fp) {
+            setvbuf(sensei_fd_fp, NULL, _IOFBF, 1 << 20);
+            fprintf(sensei_fd_fp, "# SENSEI fdstudy v2c  periodo %d (primer jacobiano)\n"
+                                  "# FD tipo col act fac fila d_ref d_fac\n"
+                                  "#   d_ref = (g(x+act)-g(x))/act   d_fac = (g(x+fac*act)-g(x))/(fac*act)\n", period);
+            atexit(sensei_fd_close);
+        }
+    }
+    sensei_fd_active = (sensei_fd_fp != NULL);
+    return sensei_fd_active;
+}
+
+int sensei_fdstudy_active(void) { return sensei_fd_active; }
+
+void sensei_fdstudy_write(const char* type, int col, double act, double fac,
+                          const double* gx, const double* ginc, const double* gs, int n)
+{
+    if (!sensei_fd_fp) return;
+    for (int k = 0; k < n; k++) {
+        double dr = (ginc[k] - gx[k]) / act;
+        double df = (gs[k] - gx[k]) / (act * fac);
+        if (fabs(dr) > 1e-6 || fabs(df) > 1e-6)
+            fprintf(sensei_fd_fp, "FD %s %d %.17g %g %d %.17g %.17g\n", type, col, act, fac, k, dr, df);
+    }
+}
+
+
+/* [v3a] Paso de diferencias finitas configurable (ver functions_SENSEI.h). */
+static int    sensei_fd_init = 0, sensei_fd_central_v = 0;
+static double sensei_fd_eps_v = -1.0, sensei_fd_hmin_v[2] = {0.0, 0.0};
+
+static void sensei_fd_read(void)
+{
+    if (sensei_fd_init) return;
+    sensei_fd_init = 1;
+    const char *e;
+    if ((e = getenv("SENSEI_FD_EPS")) && *e)       sensei_fd_eps_v = atof(e);
+    if ((e = getenv("SENSEI_FD_HMIN")) && *e)      sensei_fd_hmin_v[0] = atof(e);
+    if ((e = getenv("SENSEI_FD_HMIN_TANK")) && *e) sensei_fd_hmin_v[1] = atof(e);
+    if ((e = getenv("SENSEI_FD_CENTRAL")) && *e)   sensei_fd_central_v = (atoi(e) != 0);
+    if (sensei_fd_eps_v > 0 || sensei_fd_hmin_v[0] > 0 || sensei_fd_hmin_v[1] > 0 || sensei_fd_central_v) {
+        fprintf(stderr, "[v3a] FD: eps=%g%% hmin=%g hmin_tank=%g central=%d\n",
+                sensei_fd_eps_v, sensei_fd_hmin_v[0], sensei_fd_hmin_v[1], sensei_fd_central_v);
+    }
+    if (sensei_trace()) fprintf(sensei_trace(), "# v3a FD eps %g hmin %g hmin_tank %g central %d\n",
+                                sensei_fd_eps_v, sensei_fd_hmin_v[0], sensei_fd_hmin_v[1], sensei_fd_central_v);
+}
+
+double sensei_fd_eps(double def) { sensei_fd_read(); return (sensei_fd_eps_v > 0) ? sensei_fd_eps_v : def; }
+
+double sensei_fd_hmin(double act, int kind)
+{
+    sensei_fd_read();
+    double h = sensei_fd_hmin_v[kind];
+    if (h > 0 && fabs(act) < h) return (act < 0) ? -h : h;
+    return act;
+}
+
+int sensei_fd_hmin_set(int kind) { sensei_fd_read(); return sensei_fd_hmin_v[kind] > 0; }
+int sensei_fd_central(void)      { sensei_fd_read(); return sensei_fd_central_v; }
+
+
+/* [v3b] Ajustes de LM (ver functions_SENSEI.h). */
+int sensei_env_int(const char* name, int def)
+{
+    const char *e = getenv(name);
+    if (e && *e) {
+        int v = atoi(e);
+        fprintf(stderr, "[v3b] %s = %d (config: %d)\n", name, v, def);
+        return v;
+    }
+    return def;
+}
+
+int sensei_lm_statefix(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("SENSEI_LM_STATEFIX");
+        v = (e && *e && atoi(e) != 0) ? 1 : 0;
+        if (v) fprintf(stderr, "[v3b] SENSEI_LM_STATEFIX = 1\n");
+    }
+    return v;
+}
+
+void* sensei_ctrl_save(const Ctrl_Links_Summary* s)
+{
+    size_t n1 = (size_t)s->nPipePump, n2 = (size_t)s->nValves;
+    char *b = (char*)malloc((n1 + n2) * sizeof(int) + n2 * sizeof(double) + 1);
+    if (!b) return NULL;
+    char *p = b;
+    if (n1) { memcpy(p, s->pipe_pump_status, n1 * sizeof(int)); p += n1 * sizeof(int); }
+    if (n2) { memcpy(p, s->valve_status, n2 * sizeof(int)); p += n2 * sizeof(int);
+              memcpy(p, s->last_valve_setting, n2 * sizeof(double)); }
+    return b;
+}
+
+void sensei_ctrl_restore(Ctrl_Links_Summary* s, void* blob)
+{
+    if (!blob) return;
+    size_t n1 = (size_t)s->nPipePump, n2 = (size_t)s->nValves;
+    char *p = (char*)blob;
+    if (n1) { memcpy(s->pipe_pump_status, p, n1 * sizeof(int)); p += n1 * sizeof(int); }
+    if (n2) { memcpy(s->valve_status, p, n2 * sizeof(int)); p += n2 * sizeof(int);
+              memcpy(s->last_valve_setting, p, n2 * sizeof(double)); }
+    free(blob);
+}
+
+
+/* [v4a] Arreglos de la calibracion (ver apply_v4a.py). */
+static int sensei_flag_cached(const char* name, int* cache)
+{
+    if (*cache < 0) {
+        const char *e = getenv(name);
+        *cache = (e && *e && atoi(e) != 0) ? 1 : 0;
+        if (*cache) fprintf(stderr, "[v4a] %s = 1\n", name);
+    }
+    return *cache;
+}
+int sensei_cal_patnorm(void)    { static int c = -1; return sensei_flag_cached("SENSEI_CAL_PATNORM", &c); }
+int sensei_cal_curvecheck(void) { static int c = -1; return sensei_flag_cached("SENSEI_CAL_CURVECHECK", &c); }
+int sensei_cal_statefix(void)   { static int c = -1; return sensei_flag_cached("SENSEI_CAL_STATEFIX", &c); }
+
+/* Mismo criterio que powercurve() de EPANET 2.2 para curvas de 3 puntos
+   (q[0] = 0). Devuelve 1 si EPANET acepta la curva. */
+int sensei_curve_ok(const double* q, const double* h)
+{
+    const double TINY = 1.e-6;
+    double h0 = h[0], h1 = h[1], h2 = h[2], q1 = q[1], q2 = q[2];
+    if (h0 < TINY || h0 - h1 < TINY || h1 - h2 < TINY || q1 < TINY || q2 - q1 < TINY) return 0;
+    double h4 = h0 - h1, h5 = h0 - h2;
+    double cc = log(h5 / h4) / log(q2 / q1);
+    if (cc <= 0.0 || cc > 20.0) return 0;
+    double bb = -h4 / pow(q1, cc);
+    if (bb >= 0.0) return 0;
+    return 1;
+}
+
+/* Patron i (columna i de demand_patterns = patron i+1 de EPANET, como en
+   compute_Jacobian_calibration y edit_ph_demand_patterns) a media 1; la
+   demanda base de cada nudo con ese patron se multiplica por la media. */
+void sensei_cal_patnorm_apply(int T, int nDemPat, int nJ_Dem, int* ind_J_Dem,
+    Calib_Variables* Cur, Options Opt, EN_Project ph, int lang)
+{
+    for (int i = 0; i < nDemPat; i++) {
+        double s = 0;
+        for (int t = 0; t < T; t++) s += Cur->demand_patterns[t][i];
+        double mean = s / T;
+        if (!(mean > 0)) {
+            fprintf(stderr, "[v4a] patron %d: media %.6g, no se normaliza\n", i + 1, mean);
+            continue;
+        }
+        for (int t = 0; t < T; t++) Cur->demand_patterns[t][i] /= mean;
+        int n = 0;
+        for (int j = 0; j < nJ_Dem; j++) {
+            double pidx = 0, b = 0;
+            EN_getnodevalue(ph, ind_J_Dem[j], EN_PATTERN, &pidx);
+            if ((int)pidx != i + 1) continue;
+            if (Opt.mod_base_demands == 1) {
+                Cur->base_demands[j] *= mean;
+                b = Cur->base_demands[j];
+            } else {
+                EN_getnodevalue(ph, ind_J_Dem[j], EN_BASEDEMAND, &b);
+                b *= mean;
+            }
+            EN_setnodevalue(ph, ind_J_Dem[j], EN_BASEDEMAND, b);
+            n++;
+        }
+        fprintf(stderr, "[v4a] patron %d: media %.9g -> 1; %d demandas base x %.9g\n", i + 1, mean, n, mean);
+    }
+    edit_ph_demand_patterns(nDemPat, T, Cur->demand_patterns, ph, lang);
+}
+
+
+/* [v4b] Jacobiano y LM de la calibracion (ver apply_v4b.py). */
+int sensei_cal_central(void)  { static int c = -1; return sensei_flag_cached("SENSEI_CAL_FD_CENTRAL", &c); }
+int sensei_cal_yrestore(void) { static int c = -1; return sensei_flag_cached("SENSEI_CAL_YRESTORE", &c); }
+int sensei_cal_lmfix(void)    { static int c = -1; return sensei_flag_cached("SENSEI_CAL_LMFIX", &c); }
+double sensei_cal_reltol(void)
+{
+    static double v = -1;
+    if (v < 0) {
+        const char *e = getenv("SENSEI_CAL_RELTOL");
+        v = (e && *e) ? atof(e) : 1e-4;
+        fprintf(stderr, "[v4b] SENSEI_CAL_RELTOL = %g\n", v);
+    }
+    return v;
+}
+
+
+/* [v4c] Prior (ridge) sobre los parametros de la calibracion (ver apply_v4c.py). */
+double* sensei_prior_L = NULL;    /* diag(Lambda) del bloque activo, o NULL */
+double* sensei_prior_G = NULL;    /* Lambda (theta - theta0) */
+int     sensei_prior_n = 0;
+double  sensei_prior_pen = 0;     /* alpha * sum ((theta-theta0)/sd)^2 */
+double  sensei_prior_swse_data = 0;
+
+int sensei_cal_prior(void)  { static int c = -1; return sensei_flag_cached("SENSEI_CAL_PRIOR", &c); }
+int sensei_cal_memfix(void) { static int c = -1; return sensei_flag_cached("SENSEI_CAL_MEMFIX", &c); }
+
+static double sensei_env_dbl(const char* name, double def)
+{
+    const char *e = getenv(name);
+    return (e && *e) ? atof(e) : def;
+}
+
+double sensei_prior_alpha(void)
+{
+    static double v = -1;
+    if (v < 0) {
+        v = sensei_env_dbl("SENSEI_CAL_PRIOR_ALPHA", 1.0);
+        fprintf(stderr, "[v4c] SENSEI_CAL_PRIOR_ALPHA = %g\n", v);
+    }
+    return v;
+}
+
+/* k = tipo (columna de CM): 0 pat, 1 bd, 2 X, 3 Y, 4 val, 5 ir, 6 DW, 7 HW, 8 itl, 9 td */
+static double sensei_prior_sd(int k, double v0)
+{
+    static double cv[10];
+    static int init = 0;
+    if (!init) {
+        cv[0] = sensei_env_dbl("SENSEI_CAL_PRIOR_CV_PAT", 0.10);
+        cv[1] = sensei_env_dbl("SENSEI_CAL_PRIOR_CV_BD", 0.20);
+        cv[2] = sensei_env_dbl("SENSEI_CAL_PRIOR_CV_X", 0.05);
+        cv[3] = sensei_env_dbl("SENSEI_CAL_PRIOR_CV_Y", 0.05);
+        cv[4] = sensei_env_dbl("SENSEI_CAL_PRIOR_CV_VAL", 0.20);
+        cv[5] = sensei_env_dbl("SENSEI_CAL_PRIOR_SD_IR", 10.0);
+        cv[6] = sensei_env_dbl("SENSEI_CAL_PRIOR_CV_DW", 0.10);
+        cv[7] = sensei_env_dbl("SENSEI_CAL_PRIOR_SD_HW", 10.0);
+        cv[8] = sensei_env_dbl("SENSEI_CAL_PRIOR_CV_ITL", 0.10);
+        cv[9] = sensei_env_dbl("SENSEI_CAL_PRIOR_CV_TD", 0.02);
+        init = 1;
+        fprintf(stderr, "[v4c] prior: CV pat %g, bd %g, X %g, Y %g, val %g, SD ir %g, CV DW %g, SD HW %g, CV itl %g, td %g\n",
+            cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7], cv[8], cv[9]);
+    }
+    if (k == 5 || k == 7) return cv[k];
+    if (k == 0 && sensei_cal_patproj()) return cv[0];  /* [v5a] sd absoluta uniforme (media del patron = 1) */
+    double s = cv[k] * fabs(v0);
+    return (s > 0) ? s : cv[k];
+}
+
+/* Recorre los parametros de los tipos marcados en mask (fila de CM) en el
+   orden de columnas de compute_Jacobian_calibration. Devuelve la
+   penalizacion; si L != NULL rellena diag(Lambda) y Lambda (theta-theta0). */
+double sensei_prior_eval(int* mask, int T, int nDemPat, int nJ_Dem, int nPumpCurves, int nV,
+    int nPI, int nMP, int mod_MP, int nCP, int nT, Calib_Variables V, Calib_Variables S,
+    double* L, double* G, int* ncols)
+{
+    double a = sensei_prior_alpha(), pen = 0;
+    int col = 0;
+#define SENSEI_P(k, th, th0) do { double sd_ = sensei_prior_sd((k), (th0)); \
+        double w_ = sensei_prior_alpha_k(k) / (sd_ * sd_); double d_ = (th) - (th0); pen += w_ * d_ * d_; \
+        if (L) { L[col] = w_; G[col] = w_ * d_; sensei_prior_note(col, (k), w_ * d_ * d_); } col++; } while (0)  /* [v5b] alpha por grupo */
+    (void)a;
+    if (mask[0]) for (int t = 0; t < T; t++) for (int i = 0; i < nDemPat; i++)
+        SENSEI_P(0, V.demand_patterns[t][i], S.demand_patterns[t][i]);
+    if (mask[1] && sensei_cal_bddma() && sensei_bd_pat) for (int p = 0; p < nDemPat; p++) {  /* [v5b] multiplicador por DMA */
+        double sv = 0, ss = 0;
+        for (int i = 0; i < nJ_Dem; i++) if (sensei_bd_pat[i] == p) { sv += V.base_demands[i]; ss += S.base_demands[i]; }
+        double M_ = (ss > 0) ? sv / ss : 1.0, sd_ = sensei_prior_sd(1, 1.0);
+        double w_ = sensei_prior_alpha_k(1) / (sd_ * sd_), d_ = M_ - 1.0;
+        pen += w_ * d_ * d_;
+        if (L) { L[col] = w_ * M_ * M_; G[col] = w_ * M_ * d_; sensei_prior_note(col, 1, w_ * d_ * d_); }
+        col++;
+    }
+    else if (mask[1]) for (int i = 0; i < nJ_Dem; i++) SENSEI_P(1, V.base_demands[i], S.base_demands[i]);
+    if (mask[2]) for (int i = 0; i < nPumpCurves; i++) for (int j = 0; j < 2; j++)
+        SENSEI_P(2, V.xPumpCurves[i][j+1], S.xPumpCurves[i][j+1]);
+    if (mask[3]) for (int i = 0; i < nPumpCurves; i++) for (int j = 0; j < 3; j++)
+        SENSEI_P(3, V.yPumpCurves[i][j], S.yPumpCurves[i][j]);
+    if (mask[4]) for (int i = 0; i < nV; i++) SENSEI_P(4, V.valves_settings[i], S.valves_settings[i]);
+    if (mask[5]) for (int i = 0; i < (mod_MP ? nMP : nPI); i++)
+        SENSEI_P(5, V.roughness_coefficients[i], S.roughness_coefficients[i]);
+    if (mask[6]) for (int i = 0; i < nCP; i++) SENSEI_P(6, V.common_DW_coefs[i], S.common_DW_coefs[i]);
+    if (mask[7]) for (int i = 0; i < nCP; i++) SENSEI_P(7, V.common_HW_coefs[i], S.common_HW_coefs[i]);
+    if (mask[8]) for (int i = 0; i < nT; i++) SENSEI_P(8, V.init_tank_levels[i], S.init_tank_levels[i]);
+    if (mask[9]) for (int i = 0; i < nT; i++) SENSEI_P(9, V.tank_diameters[i], S.tank_diameters[i]);
+#undef SENSEI_P
+    if (ncols) *ncols = col;
+    return pen;
+}
+
+void sensei_prior_clear(void)
+{
+    free(sensei_prior_L); free(sensei_prior_G);
+    sensei_prior_L = NULL; sensei_prior_G = NULL; sensei_prior_n = 0;
+    sensei_prior_note_free();  /* [v5b] */
+}
+
+void sensei_prior_prepare(int* mask, int T, int nDemPat, int nJ_Dem, int nPumpCurves, int nV,
+    int nPI, int nMP, int mod_MP, int nCP, int nT, Calib_Variables V, Calib_Variables S,
+    int num_unknowns, double swse_data)
+{
+    int nc = 0;
+    sensei_prior_clear();
+    sensei_prior_eval(mask, T, nDemPat, nJ_Dem, nPumpCurves, nV, nPI, nMP, mod_MP, nCP, nT, V, S, NULL, NULL, &nc);
+    if (nc != num_unknowns) {
+        fprintf(stderr, "[v4c] AVISO: %d parametros en el prior y %d columnas en J; prior desactivado aqui\n", nc, num_unknowns);
+        return;
+    }
+    sensei_prior_L = (double*)malloc(nc * sizeof(double));
+    sensei_prior_G = (double*)malloc(nc * sizeof(double));
+    sensei_prior_n = nc;
+    sensei_prior_note_alloc(nc);  /* [v5b] */
+    sensei_prior_pen = sensei_prior_eval(mask, T, nDemPat, nJ_Dem, nPumpCurves, nV, nPI, nMP, mod_MP,
+        nCP, nT, V, S, sensei_prior_L, sensei_prior_G, NULL);
+    sensei_prior_swse_data = swse_data;
+}
+
+static double* sensei_dup(const double* a, int n)
+{
+    if (!a) return NULL;
+    double* b = (double*)malloc(n * sizeof(double));
+    memcpy(b, a, n * sizeof(double));
+    return b;
+}
+static double** sensei_dup2(double** a, int r, int cols)
+{
+    if (!a) return NULL;
+    double** b = (double**)malloc(r * sizeof(double*));
+    for (int i = 0; i < r; i++) b[i] = sensei_dup(a[i], cols);
+    return b;
+}
+
+/* Copia de la semilla (theta0). Con PATNORM, patrones a media 1 y demandas
+   base de sus nudos x media, igual que hara la calibracion. */
+Calib_Variables sensei_cal_seed(Calib_Variables Cur, Options Opt, int T, int nDemPat, int nJ_Dem,
+    int nPumpCurves, int nV, int nPI, int nMP, int mod_MP, int nCP, int nT, int* ind_J_Dem, EN_Project ph)
+{
+    Calib_Variables S = {0};
+    if (Opt.mod_patterns == 1) S.demand_patterns = sensei_dup2(Cur.demand_patterns, T, nDemPat);
+    if (Opt.mod_base_demands == 1) S.base_demands = sensei_dup(Cur.base_demands, nJ_Dem);
+    if (Opt.mod_curves_X == 1) S.xPumpCurves = sensei_dup2(Cur.xPumpCurves, nPumpCurves, 3);
+    if (Opt.mod_curves_Y == 1) S.yPumpCurves = sensei_dup2(Cur.yPumpCurves, nPumpCurves, 3);
+    if (Opt.mod_valves_settings == 1) S.valves_settings = sensei_dup(Cur.valves_settings, nV);
+    if (Opt.mod_individual_roughness == 1) S.roughness_coefficients = sensei_dup(Cur.roughness_coefficients, mod_MP ? nMP : nPI);
+    if (Opt.mod_common_roughness_DW == 1) S.common_DW_coefs = sensei_dup(Cur.common_DW_coefs, nCP);
+    if (Opt.mod_common_roughness_HW == 1) S.common_HW_coefs = sensei_dup(Cur.common_HW_coefs, nCP);
+    if (Opt.mod_init_tank_levels == 1) S.init_tank_levels = sensei_dup(Cur.init_tank_levels, nT);
+    if (Opt.mod_tank_diameters == 1) S.tank_diameters = sensei_dup(Cur.tank_diameters, nT);
+    if (Opt.mod_patterns == 1 && sensei_cal_patnorm()) {
+        for (int i = 0; i < nDemPat; i++) {
+            double s = 0;
+            for (int t = 0; t < T; t++) s += S.demand_patterns[t][i];
+            double mean = s / T;
+            if (!(mean > 0)) continue;
+            for (int t = 0; t < T; t++) S.demand_patterns[t][i] /= mean;
+            if (S.base_demands) for (int j = 0; j < nJ_Dem; j++) {
+                double pidx = 0;
+                EN_getnodevalue(ph, ind_J_Dem[j], EN_PATTERN, &pidx);
+                if ((int)pidx == i + 1) S.base_demands[j] *= mean;
+            }
+            fprintf(stderr, "[v4c] semilla del prior: patron %d normalizado (media %.9g)\n", i + 1, mean);
+        }
+    }
+    return S;
+}
+
+
+/* [v5a] Demandas: patron compensado (media 1) y separacion base/patron (ver apply_v5a.py). */
+int sensei_cal_patproj(void) { static int c = -1; return sensei_flag_cached("SENSEI_CAL_PATPROJ", &c); }
+int sensei_cal_patsep(void)  { static int c = -1; return sensei_flag_cached("SENSEI_CAL_PATSEP", &c); }
+int sensei_pp_T = 0, sensei_pp_ndp = 0;  /* bloque de patrones proyectado en el ultimo Jacobiano (0 = no) */
+
+/* J <- J*Pi en las columnas de patrones (col = i + nDemPat*t). Las entradas
+   de patrones son las primeras del triplete (el bloque de patrones va primero). */
+void sensei_patproj_jacobian(cholmod_triplet* Jt, int rows, int T, int nDemPat, cholmod_common* c)
+{
+    size_t npat = Jt->nnz;
+    int ncol = T * nDemPat;
+    int *ri = (int*)Jt->i, *ci = (int*)Jt->j;
+    double *xi = (double*)Jt->x;
+    int* cnt = (int*)calloc(ncol + 1, sizeof(int));
+    for (size_t e = 0; e < npat; e++) {
+        if (ci[e] < 0 || ci[e] >= ncol) {
+            fprintf(stderr, "[v5a] ERROR: entrada %d fuera del bloque de patrones; no se proyecta\n", (int)e);
+            free(cnt);
+            return;
+        }
+        cnt[ci[e] + 1]++;
+    }
+    for (int k = 0; k < ncol; k++) cnt[k + 1] += cnt[k];
+    int* er = (int*)malloc((npat ? npat : 1) * sizeof(int));
+    double* ex = (double*)malloc((npat ? npat : 1) * sizeof(double));
+    int* pos = (int*)malloc(ncol * sizeof(int));
+    memcpy(pos, cnt, ncol * sizeof(int));
+    for (size_t e = 0; e < npat; e++) { int k = pos[ci[e]]++; er[k] = ri[e]; ex[k] = xi[e]; }
+    free(pos);
+    double* S = (double*)calloc((size_t)rows * nDemPat, sizeof(double));  /* suma por fila y patron */
+    for (int k = 0; k < ncol; k++)
+        for (int e = cnt[k]; e < cnt[k + 1]; e++) S[(size_t)er[e] * nDemPat + k % nDemPat] += ex[e];
+    int* rmap = (int*)malloc(rows * sizeof(int));
+    int* rlist = (int*)malloc(rows * sizeof(int));
+    double* v = (double*)malloc(rows * sizeof(double));
+    int* nr = (int*)calloc(nDemPat, sizeof(int));
+    size_t need = 0;
+    for (int i = 0; i < nDemPat; i++) {  /* filas tocadas por cada patron */
+        for (int r = 0; r < rows; r++) rmap[r] = -1;
+        for (int t = 0; t < T; t++) {
+            int k = i + nDemPat * t;
+            for (int e = cnt[k]; e < cnt[k + 1]; e++) if (rmap[er[e]] < 0) { rmap[er[e]] = 0; nr[i]++; }
+        }
+        need += (size_t)nr[i] * T;
+    }
+    if (need > Jt->nzmax) {
+        if (!cholmod_reallocate_triplet(need, Jt, c)) {
+            fprintf(stderr, "[v5a] ERROR: sin memoria para J*Pi (%zu entradas); no se proyecta\n", need);
+            free(cnt); free(er); free(ex); free(S); free(rmap); free(rlist); free(v); free(nr);
+            return;
+        }
+        ri = (int*)Jt->i; ci = (int*)Jt->j; xi = (double*)Jt->x;
+    }
+    size_t nnz = 0;
+    for (int i = 0; i < nDemPat; i++) {
+        int n = 0;
+        for (int r = 0; r < rows; r++) rmap[r] = -1;
+        for (int t = 0; t < T; t++) {
+            int k = i + nDemPat * t;
+            for (int e = cnt[k]; e < cnt[k + 1]; e++)
+                if (rmap[er[e]] < 0) { rmap[er[e]] = n; rlist[n++] = er[e]; }
+        }
+        for (int t = 0; t < T; t++) {
+            int k = i + nDemPat * t;
+            for (int q = 0; q < n; q++) v[q] = -S[(size_t)rlist[q] * nDemPat + i] / T;
+            for (int e = cnt[k]; e < cnt[k + 1]; e++) v[rmap[er[e]]] += ex[e];
+            for (int q = 0; q < n; q++) if (v[q] != 0.0) {
+                ri[nnz] = rlist[q]; ci[nnz] = k; xi[nnz] = v[q]; nnz++;
+            }
+        }
+    }
+    Jt->nnz = nnz;
+    sensei_pp_T = T; sensei_pp_ndp = nDemPat;
+    fprintf(stderr, "[v5a] J*Pi: bloque de patrones %d x %d, entradas %zu -> %zu\n", rows, ncol, npat, nnz);
+    if (!sensei_cal_prior())
+        fprintf(stderr, "[v5a] AVISO: PATPROJ sin PRIOR; J'WJ es singular en 1 direccion por patron (solo LM la regulariza)\n");
+    free(cnt); free(er); free(ex); free(S); free(rmap); free(rlist); free(v); free(nr);
+}
+
+/* Paso de LM en los patrones: media 0 por patron y sin valores negativos. */
+void sensei_patproj_step(double* d, int T, int nDemPat, double omega, double** P)
+{
+    for (int i = 0; i < nDemPat; i++) {
+        double s = 0;
+        for (int t = 0; t < T; t++) s += d[i + nDemPat * t];
+        double mu = s / T;
+        for (int t = 0; t < T; t++) d[i + nDemPat * t] -= mu;
+        double f = 1.0;
+        for (int t = 0; t < T; t++) {
+            double st = omega * d[i + nDemPat * t];
+            if (st < 0 && P[t][i] + st < 0) {
+                double g = (P[t][i] > 0) ? 0.9 * P[t][i] / (-st) : 0.0;
+                if (g < f) f = g;
+            }
+        }
+        if (f < 1.0) for (int t = 0; t < T; t++) d[i + nDemPat * t] *= f;
+        fprintf(stderr, "[v5a] patron %d: media del paso %.3g eliminada%s", i + 1, mu, (f < 1.0) ? "" : "\n");
+        if (f < 1.0) fprintf(stderr, "; paso escalado x%.4g para no dar valores negativos\n", f);
+    }
+}
+
+/* sd de los patrones = sqrt(diag(Pi P Pi)); Pm = P completa (CSC). */
+void sensei_patproj_sd(cholmod_sparse* Pm, int T, int nDemPat, double* posterior_sd)
+{
+    int *pp = (int*)Pm->p, *pi = (int*)Pm->i;
+    double* px = (double*)Pm->x;
+    double* B = (double*)malloc((size_t)T * T * sizeof(double));
+    double* rm = (double*)malloc(T * sizeof(double));
+    for (int i = 0; i < nDemPat; i++) {
+        for (size_t q = 0; q < (size_t)T * T; q++) B[q] = 0;
+        for (int t = 0; t < T; t++) {
+            int k = i + nDemPat * t;
+            for (int e = pp[k]; e < pp[k + 1]; e++) {
+                int r = pi[e];
+                if (r < T * nDemPat && r % nDemPat == i) B[(size_t)(r / nDemPat) * T + t] = px[e];
+            }
+        }
+        for (int a = 0; a < T; a++) for (int b = 0; b < a; b++) {  /* simetrica aunque se guarde un triangulo */
+            double x = B[(size_t)a * T + b], y = B[(size_t)b * T + a];
+            if (x == 0) B[(size_t)a * T + b] = y;
+            if (y == 0) B[(size_t)b * T + a] = x;
+        }
+        double tot = 0, s_old = 0, s_new = 0;
+        for (int a = 0; a < T; a++) {
+            double s = 0;
+            for (int b = 0; b < T; b++) s += B[(size_t)a * T + b];
+            rm[a] = s / T; tot += rm[a];
+        }
+        tot /= T;
+        for (int t = 0; t < T; t++) {
+            int k = i + nDemPat * t;
+            double var = B[(size_t)t * T + t] - 2 * rm[t] + tot;
+            s_old += posterior_sd[k];
+            posterior_sd[k] = (var > 0) ? sqrt(var) : 0;
+            s_new += posterior_sd[k];
+        }
+        fprintf(stderr, "[v5a] patron %d: sd media sin proyectar %.6g -> con media fija %.6g\n",
+            i + 1, s_old / T, s_new / T);
+    }
+    free(B); free(rm);
+}
+
+
+/* [v5b] Bases por DMA y alpha por grupo (ver apply_v5b.py). */
+int sensei_cal_bddma(void) { static int c = -1; return sensei_flag_cached("SENSEI_CAL_BDDMA", &c); }
+int* sensei_bd_pat = NULL;        /* patron (0..nDemPat-1) de cada nudo de demanda, -1 si ninguno */
+int* sensei_prior_grp = NULL;     /* grupo (columna de CM) de cada columna del prior */
+double* sensei_prior_pc = NULL;   /* penalizacion de cada columna */
+static int sensei_prior_nnote = 0;
+
+void sensei_bddma_init(int nJ_Dem, int* ind_J_Dem, int nDemPat, EN_Project ph)
+{
+    free(sensei_bd_pat);
+    sensei_bd_pat = (int*)malloc((nJ_Dem > 0 ? nJ_Dem : 1) * sizeof(int));
+    int* cnt = (int*)calloc(nDemPat + 1, sizeof(int));
+    for (int j = 0; j < nJ_Dem; j++) {
+        double pidx = 0;
+        EN_getnodevalue(ph, ind_J_Dem[j], EN_PATTERN, &pidx);
+        int p = (int)pidx - 1;
+        sensei_bd_pat[j] = (p >= 0 && p < nDemPat) ? p : -1;
+        cnt[sensei_bd_pat[j] >= 0 ? sensei_bd_pat[j] : nDemPat]++;
+    }
+    if (sensei_cal_bddma()) {
+        for (int p = 0; p < nDemPat; p++) fprintf(stderr, "[v5b] BDDMA: patron %d -> %d nudos\n", p + 1, cnt[p]);
+        if (cnt[nDemPat]) fprintf(stderr, "[v5b] BDDMA: %d nudos sin patron de demanda (no se modifican)\n", cnt[nDemPat]);
+    }
+    free(cnt);
+}
+
+double sensei_prior_alpha_k(int k)
+{
+    static double v[10];
+    static int init = 0;
+    if (!init) {
+        static const char* tag[10] = {"PAT", "BD", "X", "Y", "VAL", "IR", "DW", "HW", "ITL", "TD"};
+        for (int i = 0; i < 10; i++) {
+            char name[64];
+            snprintf(name, sizeof(name), "SENSEI_CAL_PRIOR_ALPHA_%s", tag[i]);
+            const char* e = getenv(name);
+            v[i] = (e && *e) ? atof(e) : sensei_prior_alpha();
+            if (e && *e) fprintf(stderr, "[v5b] %s = %g\n", name, v[i]);
+        }
+        init = 1;
+    }
+    return (k >= 0 && k < 10) ? v[k] : sensei_prior_alpha();
+}
+
+void sensei_prior_note_alloc(int n)
+{
+    free(sensei_prior_grp); free(sensei_prior_pc);
+    sensei_prior_grp = (int*)malloc((n > 0 ? n : 1) * sizeof(int));
+    sensei_prior_pc = (double*)calloc((n > 0 ? n : 1), sizeof(double));
+    for (int i = 0; i < n; i++) sensei_prior_grp[i] = -1;
+    sensei_prior_nnote = n;
+}
+
+void sensei_prior_note_free(void)
+{
+    free(sensei_prior_grp); free(sensei_prior_pc);
+    sensei_prior_grp = NULL; sensei_prior_pc = NULL; sensei_prior_nnote = 0;
+}
+
+void sensei_prior_note(int col, int k, double pen)
+{
+    if (sensei_prior_grp && col >= 0 && col < sensei_prior_nnote) { sensei_prior_grp[col] = k; sensei_prior_pc[col] = pen; }
+}
+
+#define SENSEI_NBD (sensei_cal_bddma() ? nDemPat : nJ_Dem)  /* [v5b] columnas del bloque BD */
+
+
+/* [v6] Valores por defecto de la metodologia del articulo (ver apply_v6.py). */
+static const char* sensei_v6_defaults_tab[][2] = {
+    {"SENSEI_FD_EPS", "1"}, {"SENSEI_FD_HMIN", "0.02"}, {"SENSEI_FD_HMIN_TANK", "0.02"},
+    {"SENSEI_FD_CENTRAL", "1"}, {"SENSEI_LM_STATEFIX", "1"},
+    {"SENSEI_CAL_PATNORM", "1"}, {"SENSEI_CAL_CURVECHECK", "1"}, {"SENSEI_CAL_STATEFIX", "1"},
+    {"SENSEI_CAL_FD_CENTRAL", "1"}, {"SENSEI_CAL_YRESTORE", "1"}, {"SENSEI_CAL_LMFIX", "1"},
+    {"SENSEI_CAL_RELTOL", "1e-6"}, {"SENSEI_CAL_MEMFIX", "1"}, {"SENSEI_CAL_PRIOR", "1"},
+    {"SENSEI_CAL_PRIOR_ALPHA", "15"}, {"SENSEI_CAL_PATPROJ", "1"}, {"SENSEI_CAL_BDDMA", "1"},
+};
+
+__attribute__((constructor)) static void sensei_v6_defaults(void)
+{
+    const char* off = getenv("SENSEI_V6_DEFAULTS");
+    if (off && *off && atoi(off) == 0) {
+        fprintf(stderr, "[v6] SENSEI_V6_DEFAULTS=0: sin valores por defecto (comportamiento v1)\n");
+        return;
+    }
+    int n = (int)(sizeof(sensei_v6_defaults_tab) / sizeof(sensei_v6_defaults_tab[0])), set = 0;
+    for (int i = 0; i < n; i++) {
+        const char* e = getenv(sensei_v6_defaults_tab[i][0]);
+        if (e && *e) {
+            fprintf(stderr, "[v6] %s = %s (definida por el usuario)\n", sensei_v6_defaults_tab[i][0], e);
+            continue;
+        }
+        char buf[128];
+        snprintf(buf, sizeof(buf), "%s=%s", sensei_v6_defaults_tab[i][0], sensei_v6_defaults_tab[i][1]);
+        _putenv(_strdup(buf));  /* msvcrt copia la cadena; el duplicado solo evita depender de ello */
+        set++;
+    }
+    fprintf(stderr, "[v6] metodologia del articulo: %d valores por defecto aplicados\n", set);
+}
+
+
+/* [v6b] Generador de medidas sinteticas configurable (ver apply_v6b.py). */
+static const char* sensei_gen_str(const char* name, const char* def)
+{
+    const char* e = getenv(name);
+    return (e && *e) ? e : def;
+}
+const char* sensei_gen_emitter_node(void) { return sensei_gen_str("SENSEI_GEN_EMITTER_NODE", "J59"); }
+int    sensei_gen_emitter_on(void)   { return strcmp(sensei_gen_emitter_node(), "-") != 0; }
+double sensei_gen_emitter_coef(void) { return atof(sensei_gen_str("SENSEI_GEN_EMITTER_COEF", "1.0")); }
+long   sensei_gen_emitter_time(void) { return atol(sensei_gen_str("SENSEI_GEN_EMITTER_TIME", "25200")); }
+
+
+/* [v6c] Caudal fugado en el nudo del emisor (ver apply_v6c.py). */
+int    sensei_emitter_idx = 0;    /* indice EPANET del nudo con emisor (0 = ninguno) */
+double sensei_leak_inst = 0.0;    /* EN_DEMAND - EN_BASEDEMAND en el instante inicial del periodo */
+
+int sensei_trace_on(int period)
+{
+    if (sensei_trace() == NULL) return 0;
+    if (sensei_trace_p0 < 0) return 1;
+    return (period >= sensei_trace_p0 && period <= sensei_trace_p1);
+}
+
+void sensei_trace_ctx(const char* fmt, ...)
+{
+    va_list ap; va_start(ap, fmt);
+    vsnprintf(sensei_trace_ctx_buf, sizeof sensei_trace_ctx_buf, fmt, ap);
+    va_end(ap);
+    for (char *p = sensei_trace_ctx_buf; *p; p++) if (*p == ' ') *p = '_';
+    strcpy(sensei_trace_sub_buf, "-");
+}
+
+void sensei_trace_sub(const char* fmt, ...)
+{
+    va_list ap; va_start(ap, fmt);
+    vsnprintf(sensei_trace_sub_buf, sizeof sensei_trace_sub_buf, fmt, ap);
+    va_end(ap);
+    for (char *p = sensei_trace_sub_buf; *p; p++) if (*p == ' ') *p = '_';
+}
+
+long sensei_trace_begin_sim(int period)
+{
+    if (!sensei_trace_on(period)) return -1;
+    long id = ++sensei_trace_nsim;
+    fprintf(sensei_trace_fp, "SIM %ld %d %s %s\n", id, period, sensei_trace_ctx_buf, sensei_trace_sub_buf);
+    return id;
+}
+
+void sensei_trace_step(EN_Project ph, long sim, long t_now)
+{
+    FILE *fp = sensei_trace_fp;
+    if (fp == NULL || sim < 0) return;
+    double iters = -1, relerr = -1, maxh = -1, maxq = -1, v;
+    EN_getstatistic(ph, EN_ITERATIONS, &iters);
+    EN_getstatistic(ph, EN_RELATIVEERROR, &relerr);
+    EN_getstatistic(ph, EN_MAXHEADERROR, &maxh);
+    EN_getstatistic(ph, EN_MAXFLOWCHANGE, &maxq);
+    fprintf(fp, "STEP %ld %ld %.0f %.17g %.17g %.17g |", sim, t_now, iters, relerr, maxh, maxq);
+    int nL = 0, ty;
+    EN_getcount(ph, EN_LINKCOUNT, &nL);
+    for (int k = 1; k <= nL; k++) {
+        EN_getlinktype(ph, k, &ty);
+        if (ty == EN_PUMP) { v = -1; EN_getlinkvalue(ph, k, EN_PUMP_STATE, &v); fprintf(fp, " %d", (int)v); }
+    }
+    fprintf(fp, " |");
+    for (int k = 1; k <= nL; k++) {
+        EN_getlinktype(ph, k, &ty);
+        if (ty > EN_PUMP) { v = -1; EN_getlinkvalue(ph, k, EN_STATUS, &v); fprintf(fp, " %d", (int)v); }
+    }
+    fprintf(fp, " |");
+    for (int k = 1; k <= nL; k++) {
+        EN_getlinktype(ph, k, &ty);
+        if (ty > EN_PUMP) { v = -1; EN_getlinkvalue(ph, k, EN_SETTING, &v); fprintf(fp, " %.17g", v); }
+    }
+    fprintf(fp, "\n");
+}
 
 void sensei_pause(void)
 {
@@ -2879,6 +3652,7 @@ void prepare_ph_for_new_period(int t, int nJ, int nR, int nT, int add_emitter,
     //Añadir coef. emisor en nodo concreto si se ha configurado hacerlo en este periodo o antes
     if (period_to_add_emitter <= t && add_emitter == 1){
         EN_setnodevalue(ph, emitter_index, EN_EMITTER, emitter_coef);
+        if (sensei_trace()) fprintf(sensei_trace(), "EMITTER %d %d %.17g\n", t, emitter_index, emitter_coef);  /* [v2a] */
         // printf("Coef. emisor de %.4f en nodo de indice %d \n\n", emitter_coef, emitter_index);
     }
        
@@ -3123,8 +3897,9 @@ double* run_single_period_simulation(long patternStep, long hydStep, int nJ, int
 
     EN_closeH(ph);   // Libera estado previo
     EN_openH(ph);    // Prepara nuevo estado
-    EN_initH(ph, 1); //Iniciar motor hidráulico
+    EN_initH(ph, sensei_inith_flag(1)); //Iniciar motor hidráulico  /* [v2b] bandera por SENSEI_INITH */
 
+    long trace_sim = sensei_trace_begin_sim(period);  /* [v2a] */
 
     double value_to_store, tank_level;
     int element_index;
@@ -3155,6 +3930,7 @@ double* run_single_period_simulation(long patternStep, long hydStep, int nJ, int
             printf(messages[MSG_ERR_EN_RUNH][lang], time, msg);
             // system("pause");
         }
+        if (trace_sim >= 0) sensei_trace_step(ph, trace_sim, time);  /* [v2a] */
         //printf("Tiempo transcurrido: %ld segundos\n", time);
 
         if (check_ctrl == 1){
@@ -3176,6 +3952,12 @@ double* run_single_period_simulation(long patternStep, long hydStep, int nJ, int
             if (t > 1) break; 
 
             if (t == 0){
+                if (sensei_emitter_idx > 0) {  /* [v6c] caudal fugado en el instante inicial */
+                    double sensei_d = 0, sensei_b = 0;
+                    EN_getnodevalue(ph, sensei_emitter_idx, EN_DEMAND, &sensei_d);
+                    EN_getnodevalue(ph, sensei_emitter_idx, EN_BASEDEMAND, &sensei_b);
+                    sensei_leak_inst = sensei_d - sensei_b;
+                }
                 // EN_getnodeindex(ph, "J118", &element_index);
                 // EN_getnodevalue(ph, element_index, EN_BASEDEMAND, &value_to_store);
                 // double demand;
@@ -3201,6 +3983,8 @@ double* run_single_period_simulation(long patternStep, long hydStep, int nJ, int
 
                 for (int i = 0; i < nFM; i++){  //Flujos al principio del intervalo
                     EN_getlinkvalue(ph, fm_positions[i], EN_FLOW, &value_to_store);
+                    if (trace_sim >= 0 && fabs(value_to_store) > 0 && fabs(value_to_store) < 0.1)  /* [v2a] */
+                        fprintf(sensei_trace(), "THR %ld FM %d %.17g\n", trace_sim, fm_positions[i], value_to_store);
                     if (fabs(value_to_store) < 0.05){  //Evitar pseudo-ceros (numéricos)
                         gx[i+nDM+nWLM+nPM] = 0;
                     } else {
@@ -3218,6 +4002,8 @@ double* run_single_period_simulation(long patternStep, long hydStep, int nJ, int
 
                 //printf("Flujos promediados: \n");
                 for (int i = 0; i < nFM_avg; i++){ //Flujos promediados durante el intervalo
+                    if (trace_sim >= 0 && fabs(sum_weighted_flows[i]) > 0 && fabs(sum_weighted_flows[i])/patternStep < 0.1)  /* [v2a] */
+                        fprintf(sensei_trace(), "THR %ld FMAVG %d %.17g\n", trace_sim, fm_avg_positions[i], sum_weighted_flows[i]/patternStep);
                     if (fabs(sum_weighted_flows[i])/patternStep < 0.05){
                         gx[i+nDM+nWLM+nPM+nFM] = 0;
                     } else {
@@ -3244,6 +4030,7 @@ double* run_single_period_simulation(long patternStep, long hydStep, int nJ, int
             printf(messages[MSG_ERR_EN_NEXTH][lang], time, msg);
             SENSEI_PAUSE();
         }
+        if (trace_sim >= 0) fprintf(sensei_trace(), "TSTEP %ld %ld\n", trace_sim, tstep);  /* [v2a] */
         //printf("Tamaño del siguiente paso: %ld segundos\n", tstep);
 
         for (int i = 0; i < nFM_avg; i++){  //En parada intermedia, agregar flujo ponderado por el tiempo transcurrido
@@ -3361,7 +4148,17 @@ double* run_whole_synthetic_simulation(long patternStep, long hydStep, int T, in
     long tstep = 1;   // Inicializamos en 1 seg para entrar al while
 
     //Especificar el ID del nodo en el que queremos aumentar repentinamente el coef. emisor
-    EN_getnodeindex(ph, "J59", &element_index);  
+    element_index = 0;  /* [v6b] emisor configurable */
+    if (sensei_gen_emitter_on()) {
+        if (EN_getnodeindex(ph, sensei_gen_emitter_node(), &element_index)) {
+            fprintf(stderr, "[v6b] ERROR: no existe el nudo %s\n", sensei_gen_emitter_node());
+            exit(EXIT_FAILURE);
+        }
+        fprintf(stderr, "[v6b] emisor en %s, coeficiente %g, desde t = %ld s\n",
+            sensei_gen_emitter_node(), sensei_gen_emitter_coef(), sensei_gen_emitter_time());
+    } else {
+        fprintf(stderr, "[v6b] sin emisor (SENSEI_GEN_EMITTER_NODE = -)\n");
+    }
 
     //Especificar el ID de la tubería en la que queremos reducir repentinamente
     //el coef. de rugosidad
@@ -3462,6 +4259,14 @@ double* run_whole_synthetic_simulation(long patternStep, long hydStep, int T, in
                 // }
             }
 
+            if (sensei_gen_emitter_on() && element_index > 0) {  /* [v6c] fuga real en el instante t */
+                double sensei_d = 0, sensei_b = 0, sensei_p = 0, sensei_pv = 1.0;
+                EN_getnodevalue(ph, element_index, EN_DEMAND, &sensei_d);
+                EN_getnodevalue(ph, element_index, EN_BASEDEMAND, &sensei_b);
+                EN_getnodevalue(ph, element_index, EN_PATTERN, &sensei_p);
+                if ((int)sensei_p > 0) EN_getpatternvalue(ph, (int)sensei_p, t+1, &sensei_pv);
+                fprintf(stderr, "[v6c] fuga real t=%d: %.6f\n", t, sensei_d - sensei_b*sensei_pv);
+            }
             //Guardamos la presión en aquellos nodos con piezómetro
             for (int i = 0; i < nPM; i++){
                 EN_getnodevalue(ph, pm_positions[i], EN_PRESSURE, &value_to_store);
@@ -3495,8 +4300,8 @@ double* run_whole_synthetic_simulation(long patternStep, long hydStep, int T, in
         // AQUÍ ES DONDE INDUCIMOS EL FALLO
         // IMPORTANTE que sea múltiplo de hydStep (si no, no está asegurado que
         // el motor pare en ese instante)
-        if (next_checkpoint <= 25201 && next_checkpoint >= 25199){ //corresponde a las 7:00
-            EN_setnodevalue(ph, element_index, EN_EMITTER, 1.0);
+        if (sensei_gen_emitter_on() && labs(next_checkpoint - sensei_gen_emitter_time()) <= 1){  /* [v6b] */
+            EN_setnodevalue(ph, element_index, EN_EMITTER, sensei_gen_emitter_coef());
             printf("Acabamos de cambiar el coef. emisor !!!! (tiempo: %ld) \n", next_checkpoint);
             SENSEI_PAUSE();
         }
@@ -4023,6 +4828,8 @@ cholmod_sparse* compute_Jacobian_multiperiod_SE(int num_unknowns, long patternSt
     J_triplet->nnz = 0;  // Inicializar número de elementos no nulos
 
     double* gx_inc = NULL;
+    sensei_fdstudy_begin(t);  /* [v2c] */
+    double* gx_dec = NULL;    /* [v3a] g(x-h) para diferencias centradas */
 
     // printf("Tenemos %d filas y %d columnas \n\n", rows, columns);
 
@@ -4039,12 +4846,14 @@ cholmod_sparse* compute_Jacobian_multiperiod_SE(int num_unknowns, long patternSt
         if (old_value == 0){
             act = 0.05;
         } else {
-            act = epsilon/100*old_value;
+            act = sensei_fd_eps(epsilon)/100*old_value;  /* [v3a] */
         }
+        act = sensei_fd_hmin(act, 0);  /* [v3a] suelo absoluto (demanda) */
         new_value = old_value + act;
 
 
         EN_setnodevalue(ph, ind_J_Dem[i], EN_BASEDEMAND, new_value);
+        sensei_trace_sub("dem %d", i);  /* [v2a] */
 
         if (gx_inc != NULL){
             free(gx_inc);
@@ -4055,11 +4864,21 @@ cholmod_sparse* compute_Jacobian_multiperiod_SE(int num_unknowns, long patternSt
             fm_avg_positions, ind_J_Dem, nCtrl_01, nCtrl_23, nPI, nPU, t, 0, 
             Controls_01, Controls_23, Controls_Links_Summary, ph, lang);
 
+        if (gx_dec != NULL) { free(gx_dec); gx_dec = NULL; }  /* [v3a] */
+        if (sensei_fd_central() && old_value - act >= 0) {
+            EN_setnodevalue(ph, ind_J_Dem[i], EN_BASEDEMAND, old_value - act);
+            sensei_trace_sub("dem- %d", i);
+            gx_dec = run_single_period_simulation(patternStep, hydStep, nJ, nR, nT, nJ_Dem, 
+                nDM, nWLM, nPM, nFM, nFM_avg, m, m_aug, wlm_positions, pm_positions, fm_positions, 
+                fm_avg_positions, ind_J_Dem, nCtrl_01, nCtrl_23, nPI, nPU, t, 0, 
+                Controls_01, Controls_23, Controls_Links_Summary, ph, lang);
+            EN_setnodevalue(ph, ind_J_Dem[i], EN_BASEDEMAND, new_value);
+        }
 
         col_index = i;
 
         for (int k = 0; k < m_aug; k++) {
-            derivative = (gx_inc[k]-gx[k])/act;
+            derivative = (gx_dec != NULL) ? (gx_inc[k]-gx_dec[k])/(2*act) : (gx_inc[k]-gx[k])/act;  /* [v3a] */
             if (fabs(derivative) > 0.0001) {  //Si la derivada no es cero, la ponemos como non-zero en la jacobiana
                 ((int*)J_triplet->i)[J_triplet->nnz] = k;  // Fila
                 ((int*)J_triplet->j)[J_triplet->nnz] = col_index;  // Columna
@@ -4068,6 +4887,27 @@ cholmod_sparse* compute_Jacobian_multiperiod_SE(int num_unknowns, long patternSt
             }
         }
 
+        if (sensei_trace_on(t)) {  /* [v2a] resumen de la columna, recalculado (solo lectura) */
+            int jn = 0, jarg = -1; double jmax = 0, jsum = 0, jsabs = 0;
+            for (int k = 0; k < m_aug; k++) {
+                double d = (gx_inc[k]-gx[k])/act;
+                if (fabs(d) > 0.0001) { jn++; jsum += d; jsabs += fabs(d); if (fabs(d) > jmax) { jmax = fabs(d); jarg = k; } }
+            }
+            fprintf(sensei_trace(), "JCOL %d %s %d %.17g %d %.17g %d %.17g %.17g\n", t, "dem", col_index, act, jn, jmax, jarg, jsum, jsabs);
+        }
+        if (sensei_fdstudy_active()) {  /* [v2c] pasos extra; no entran en J */
+            static const double fdfac[4] = {0.01, 0.1, 10.0, -1.0};
+            for (int q = 0; q < 4; q++) {
+                EN_setnodevalue(ph, ind_J_Dem[i], EN_BASEDEMAND, old_value + act*fdfac[q]);
+                sensei_trace_sub("fd %s %d x%g", "dem", col_index, fdfac[q]);
+                double* gs = run_single_period_simulation(patternStep, hydStep, nJ, nR, nT, nJ_Dem, 
+                    nDM, nWLM, nPM, nFM, nFM_avg, m, m_aug, wlm_positions, pm_positions, fm_positions, 
+                    fm_avg_positions, ind_J_Dem, nCtrl_01, nCtrl_23, nPI, nPU, t, 0, 
+                    Controls_01, Controls_23, Controls_Links_Summary, ph, lang);
+                sensei_fdstudy_write("dem", col_index, act, fdfac[q], gx, gx_inc, gs, m_aug);
+                free(gs);
+            }
+        }
         EN_setnodevalue(ph, ind_J_Dem[i], EN_BASEDEMAND, old_value);  //Reestablecer demanda base anterior
     }
 
@@ -4076,16 +4916,19 @@ cholmod_sparse* compute_Jacobian_multiperiod_SE(int num_unknowns, long patternSt
 
     for (int i = 0; i < nT; i++){
         EN_getnodevalue(ph, nJ+nR+i+1, EN_TANKLEVEL, &old_value);
-        if (old_value*(1+epsilon/100) >= max_tank_levels[i]){  //Si al perturbar nos pasamos, perturbamos hacia abajo
-            act = -epsilon/100*old_value;
+        if (old_value*(1+sensei_fd_eps(epsilon)/100) >= max_tank_levels[i]){  //Si al perturbar nos pasamos, perturbamos hacia abajo  /* [v3a] */
+            act = -sensei_fd_eps(epsilon)/100*old_value;
         } else if (old_value == 0){
             act = 0.1;
         } else {
-            act = epsilon/100*old_value;
+            act = sensei_fd_eps(epsilon)/100*old_value;
         }
+        act = sensei_fd_hmin(act, 1);  /* [v3a] suelo absoluto (tanque) */
+        if (sensei_fd_hmin_set(1) && old_value + act >= max_tank_levels[i]) act = -fabs(act);  /* [v3a] */
         new_value = old_value + act;
 
         EN_setnodevalue(ph, nJ+nR+i+1, EN_TANKLEVEL, new_value);
+        sensei_trace_sub("tank %d", i);  /* [v2a] */
 
         if (gx_inc != NULL){
             free(gx_inc);
@@ -4096,10 +4939,22 @@ cholmod_sparse* compute_Jacobian_multiperiod_SE(int num_unknowns, long patternSt
             fm_avg_positions, ind_J_Dem, nCtrl_01, nCtrl_23, nPI, nPU, t, 0, 
             Controls_01, Controls_23, Controls_Links_Summary, ph, lang);
 
+        if (gx_dec != NULL) { free(gx_dec); gx_dec = NULL; }  /* [v3a] */
+        if (sensei_fd_central() && old_value - act >= min_tank_levels[i] && old_value - act <= max_tank_levels[i]
+                                && new_value >= min_tank_levels[i] && new_value <= max_tank_levels[i]) {
+            EN_setnodevalue(ph, nJ+nR+i+1, EN_TANKLEVEL, old_value - act);
+            sensei_trace_sub("tank- %d", i);
+            gx_dec = run_single_period_simulation(patternStep, hydStep, nJ, nR, nT, nJ_Dem, 
+                nDM, nWLM, nPM, nFM, nFM_avg, m, m_aug, wlm_positions, pm_positions, fm_positions, 
+                fm_avg_positions, ind_J_Dem, nCtrl_01, nCtrl_23, nPI, nPU, t, 0, 
+                Controls_01, Controls_23, Controls_Links_Summary, ph, lang);
+            EN_setnodevalue(ph, nJ+nR+i+1, EN_TANKLEVEL, new_value);
+        }
+
         col_index = nJ_Dem + i;
 
         for (int k = 0; k < m_aug; k++) {
-            derivative = (gx_inc[k]-gx[k])/act;
+            derivative = (gx_dec != NULL) ? (gx_inc[k]-gx_dec[k])/(2*act) : (gx_inc[k]-gx[k])/act;  /* [v3a] */
             if (fabs(derivative) > 0.0001) {  //Si la derivada no es cero, la ponemos como non-zero en la jacobiana
                 ((int*)J_triplet->i)[J_triplet->nnz] = k;  // Fila
                 ((int*)J_triplet->j)[J_triplet->nnz] = col_index;  // Columna
@@ -4108,11 +4963,33 @@ cholmod_sparse* compute_Jacobian_multiperiod_SE(int num_unknowns, long patternSt
             }
         }
 
+        if (sensei_trace_on(t)) {  /* [v2a] resumen de la columna, recalculado (solo lectura) */
+            int jn = 0, jarg = -1; double jmax = 0, jsum = 0, jsabs = 0;
+            for (int k = 0; k < m_aug; k++) {
+                double d = (gx_inc[k]-gx[k])/act;
+                if (fabs(d) > 0.0001) { jn++; jsum += d; jsabs += fabs(d); if (fabs(d) > jmax) { jmax = fabs(d); jarg = k; } }
+            }
+            fprintf(sensei_trace(), "JCOL %d %s %d %.17g %d %.17g %d %.17g %.17g\n", t, "tank", col_index, act, jn, jmax, jarg, jsum, jsabs);
+        }
+        if (sensei_fdstudy_active()) {  /* [v2c] pasos extra; no entran en J */
+            static const double fdfac[4] = {0.01, 0.1, 10.0, -1.0};
+            for (int q = 0; q < 4; q++) {
+                EN_setnodevalue(ph, nJ+nR+i+1, EN_TANKLEVEL, old_value + act*fdfac[q]);
+                sensei_trace_sub("fd %s %d x%g", "tank", col_index, fdfac[q]);
+                double* gs = run_single_period_simulation(patternStep, hydStep, nJ, nR, nT, nJ_Dem, 
+                    nDM, nWLM, nPM, nFM, nFM_avg, m, m_aug, wlm_positions, pm_positions, fm_positions, 
+                    fm_avg_positions, ind_J_Dem, nCtrl_01, nCtrl_23, nPI, nPU, t, 0, 
+                    Controls_01, Controls_23, Controls_Links_Summary, ph, lang);
+                sensei_fdstudy_write("tank", col_index, act, fdfac[q], gx, gx_inc, gs, m_aug);
+                free(gs);
+            }
+        }
         EN_setnodevalue(ph, nJ+nR+i+1, EN_TANKLEVEL, old_value);  //Reestablecemos valor antiguo
     }
 
 
     free(gx_inc);
+    if (gx_dec != NULL) free(gx_dec);  /* [v3a] */
 
     // cholmod_print_triplet(J_triplet, "TRIPLET", c);
 
@@ -4281,6 +5158,15 @@ cholmod_sparse* compute_Jacobian_snapshot_SE(int num_unknowns, int add_emitter, 
  * 
  * @note CALIBRACIÓN
  */
+
+/* [v4b] curva Y con la coordenada j cambiada a val: valida para EPANET? */
+static int sensei_y_dec_ok(const double* q, const double* y, int j, double val)
+{
+    double h[3] = {y[0], y[1], y[2]};
+    h[j] = val;
+    return sensei_curve_ok(q, h);
+}
+
 cholmod_sparse* compute_Jacobian_calibration(int* columns, long patternStep, long hydStep, int T, 
     double epsilon, int nDM, int nWLM, int nPM, int nFM, int nFM_avg, int* wlm_positions, 
     int* pm_positions, int* fm_positions, int* fm_avg_positions, int nJ, int nR, int nT, int nPI, 
@@ -4311,13 +5197,14 @@ cholmod_sparse* compute_Jacobian_calibration(int* columns, long patternStep, lon
     int m_td = CM[stage][9]; //Para modificar los diámetros de tanques (tank diameters)
 
 
-    *columns = m_pat*T*nDemPat + m_bd*nJ_Dem + m_pcX*2*nPumpCurves + m_pcY*3*nPumpCurves + 
+    *columns = m_pat*T*nDemPat + m_bd*SENSEI_NBD + m_pcX*2*nPumpCurves + m_pcY*3*nPumpCurves + 
     m_set*nV + m_ir*((1-mod_MP)*nPI + mod_MP*nMP) + m_cr_DW*nCP + m_cr_HW*nCP +
     m_itl*nT + m_td*nT;
 
     size_t estimated_nnz = (size_t)(1.00*rows*(*columns));  //Siendo MUY generosos! Pero hay casos no muy dispersos (por si acaso!)
     cholmod_triplet* J_triplet = cholmod_allocate_triplet(rows, *columns, estimated_nnz, 0, CHOLMOD_REAL, c);
     J_triplet->nnz = 0;  // Inicializar número de elementos no nulos
+    sensei_pp_ndp = 0;  /* [v5a] */
 
     double* gx_inc = NULL;
 
@@ -4359,12 +5246,21 @@ cholmod_sparse* compute_Jacobian_calibration(int* columns, long patternStep, lon
                 gx_inc = run_whole_simulation_calibration(patternStep, hydStep, T, nJ, nR, nT, nJ_Dem, 
                     nDM, nWLM,nPM, nFM, nFM_avg, nDemPat, m, all_demands_nodes_rows, wlm_positions, 
                     pm_positions, fm_positions, fm_avg_positions, ind_J_Dem, ph, lang);
+        double* gx_dec = NULL;  /* [v4b] bloque pat */
+        if (sensei_cal_central() && (old_value - act >= 0)) {
+        EN_setpatternvalue(ph, i+1, t+1, old_value - act);
+        gx_dec = run_whole_simulation_calibration(patternStep, hydStep, T, nJ, nR, nT, nJ_Dem, 
+                    nDM, nWLM,nPM, nFM, nFM_avg, nDemPat, m, all_demands_nodes_rows, wlm_positions, 
+                    pm_positions, fm_positions, fm_avg_positions, ind_J_Dem, ph, lang);
+        
+        }
+
 
                 col_index = i+nDemPat*t;
 
                 double suma = 0;
                 for (int k = 0; k < m*T; k++) {
-                    derivative = (gx_inc[k]-gx[k])/act;
+                    derivative = (gx_dec != NULL) ? (gx_inc[k]-gx_dec[k])/(2*act) : (gx_inc[k]-gx[k])/act;  /* [v4b] */
                     if (fabs(derivative) > 0.0001) {  //Si la derivada no es cero, la ponemos como non-zero en la jacobiana
                         suma += fabs(derivative);
                         ((int*)J_triplet->i)[J_triplet->nnz] = k;  // Fila
@@ -4374,6 +5270,7 @@ cholmod_sparse* compute_Jacobian_calibration(int* columns, long patternStep, lon
                     }
                 }
 
+                if (gx_dec != NULL) { free(gx_dec); gx_dec = NULL; }  /* [v4b] */
                 if (suma < 0.1){  //Si toda la columna es nula (o casi), forzamos que el elemento (fila = col_index, columna = col_index) de J sea 0.0001 para evitar columnas nulas
                     //printf("Dentro de IF \n\n");
                     ((int*)J_triplet->i)[J_triplet->nnz] = col_index;  // Fila
@@ -4387,8 +5284,58 @@ cholmod_sparse* compute_Jacobian_calibration(int* columns, long patternStep, lon
         }
         printf("\n");
     }
+    if (m_pat == 1 && sensei_cal_patproj())  /* [v5a] J <- J*Pi en los patrones */
+        sensei_patproj_jacobian(J_triplet, rows, T, nDemPat, c);
 
-    if (m_bd == 1){
+    if (m_bd == 1 && sensei_cal_bddma() && sensei_bd_pat){  /* [v5b] un multiplicador por DMA: b_j <- b_j (1 + d_p) */
+        if (lang == 0) printf("\nModificando demandas base (un multiplicador por DMA)\n\n");
+        else printf("\nModifying base demands (one multiplier per DMA)\n\n");
+        double* sensei_b0 = (double*)malloc((nJ_Dem > 0 ? nJ_Dem : 1) * sizeof(double));
+        for (int j = 0; j < nJ_Dem; j++) EN_getnodevalue(ph, ind_J_Dem[j], EN_BASEDEMAND, &sensei_b0[j]);
+        for (int p = 0; p < nDemPat; p++){
+            act = epsilon/100;
+            for (int j = 0; j < nJ_Dem; j++) if (sensei_bd_pat[j] == p)
+                EN_setnodevalue(ph, ind_J_Dem[j], EN_BASEDEMAND, sensei_b0[j]*(1.0 + act));
+            if (gx_inc != NULL){
+                free(gx_inc);
+                gx_inc = NULL;
+            }
+            gx_inc = run_whole_simulation_calibration(patternStep, hydStep, T, nJ, nR, nT, nJ_Dem,
+                nDM, nWLM,nPM, nFM, nFM_avg, nDemPat, m, all_demands_nodes_rows, wlm_positions,
+                pm_positions, fm_positions, fm_avg_positions, ind_J_Dem, ph, lang);
+            double* gx_dec = NULL;
+            if (sensei_cal_central()) {
+                for (int j = 0; j < nJ_Dem; j++) if (sensei_bd_pat[j] == p)
+                    EN_setnodevalue(ph, ind_J_Dem[j], EN_BASEDEMAND, sensei_b0[j]*(1.0 - act));
+                gx_dec = run_whole_simulation_calibration(patternStep, hydStep, T, nJ, nR, nT, nJ_Dem,
+                    nDM, nWLM,nPM, nFM, nFM_avg, nDemPat, m, all_demands_nodes_rows, wlm_positions,
+                    pm_positions, fm_positions, fm_avg_positions, ind_J_Dem, ph, lang);
+            }
+            col_index = m_pat*nDemPat*T + p;
+            double suma = 0;
+            for (int k = 0; k < m*T; k++) {
+                derivative = (gx_dec != NULL) ? (gx_inc[k]-gx_dec[k])/(2*act) : (gx_inc[k]-gx[k])/act;
+                if (fabs(derivative) > 0.0001) {
+                    suma += fabs(derivative);
+                    ((int*)J_triplet->i)[J_triplet->nnz] = k;
+                    ((int*)J_triplet->j)[J_triplet->nnz] = col_index;
+                    ((double*)J_triplet->x)[J_triplet->nnz] = derivative;
+                    J_triplet->nnz++;
+                }
+            }
+            if (gx_dec != NULL) { free(gx_dec); gx_dec = NULL; }
+            if (suma < 0.1){
+                ((int*)J_triplet->i)[J_triplet->nnz] = col_index;
+                ((int*)J_triplet->j)[J_triplet->nnz] = col_index;
+                ((double*)J_triplet->x)[J_triplet->nnz] = 0.0001;
+                J_triplet->nnz++;
+            }
+            for (int j = 0; j < nJ_Dem; j++) if (sensei_bd_pat[j] == p)
+                EN_setnodevalue(ph, ind_J_Dem[j], EN_BASEDEMAND, sensei_b0[j]);  //Reestablecer demandas base
+        }
+        free(sensei_b0);
+    }
+    else if (m_bd == 1){
         if (lang == 0) printf("\nModificando demandas base (para cada junction de demanda)\n\n");
         else printf("\nModifying base demands (for every demand junction)\n\n");
 
@@ -4410,12 +5357,21 @@ cholmod_sparse* compute_Jacobian_calibration(int* columns, long patternStep, lon
             gx_inc = run_whole_simulation_calibration(patternStep, hydStep, T, nJ, nR, nT, nJ_Dem, 
                 nDM, nWLM,nPM, nFM, nFM_avg, nDemPat, m, all_demands_nodes_rows, wlm_positions, 
                 pm_positions, fm_positions, fm_avg_positions, ind_J_Dem, ph, lang);
+        double* gx_dec = NULL;  /* [v4b] bloque bd */
+        if (sensei_cal_central() && (old_value - act >= 0)) {
+        EN_setnodevalue(ph, ind_J_Dem[i], EN_BASEDEMAND, old_value - act);
+        gx_dec = run_whole_simulation_calibration(patternStep, hydStep, T, nJ, nR, nT, nJ_Dem, 
+                nDM, nWLM,nPM, nFM, nFM_avg, nDemPat, m, all_demands_nodes_rows, wlm_positions, 
+                pm_positions, fm_positions, fm_avg_positions, ind_J_Dem, ph, lang);
+        
+        }
+
 
             col_index = m_pat*nDemPat*T + i;
 
             double suma = 0;
             for (int k = 0; k < m*T; k++) {
-                derivative = (gx_inc[k]-gx[k])/act;
+                derivative = (gx_dec != NULL) ? (gx_inc[k]-gx_dec[k])/(2*act) : (gx_inc[k]-gx[k])/act;  /* [v4b] */
                 if (fabs(derivative) > 0.0001) {  //Si la derivada no es cero, la ponemos como non-zero en la jacobiana
                     suma += fabs(derivative);
                     ((int*)J_triplet->i)[J_triplet->nnz] = k;  // Fila
@@ -4425,7 +5381,8 @@ cholmod_sparse* compute_Jacobian_calibration(int* columns, long patternStep, lon
                 }
             }
 
-            if (suma < 0.1){  //Si toda la columna es nula (o casi), forzamos que el elemento (fila = col_index, columna = col_index) de J sea 0.0001 para evitar columnas nulas
+            if (gx_dec != NULL) { free(gx_dec); gx_dec = NULL; }  /* [v4b] */
+                if (suma < 0.1){  //Si toda la columna es nula (o casi), forzamos que el elemento (fila = col_index, columna = col_index) de J sea 0.0001 para evitar columnas nulas
                 //printf("Dentro de IF \n\n");
                 ((int*)J_triplet->i)[J_triplet->nnz] = col_index;  // Fila
                 ((int*)J_triplet->j)[J_triplet->nnz] = col_index;  // Columna
@@ -4475,12 +5432,22 @@ cholmod_sparse* compute_Jacobian_calibration(int* columns, long patternStep, lon
                 gx_inc = run_whole_simulation_calibration(patternStep, hydStep, T, nJ, nR, nT, nJ_Dem, 
                     nDM, nWLM,nPM, nFM, nFM_avg, nDemPat, m, all_demands_nodes_rows, wlm_positions, 
                     pm_positions, fm_positions, fm_avg_positions, ind_J_Dem, ph, lang);
+        double* gx_dec = NULL;  /* [v4b] bloque X */
+        if (sensei_cal_central() && (xCurves_inc[i][j+1] - 2*act > xCurves_inc[i][j])) {
+        xCurves_inc[i][j+1] = old_value - act;
+        edit_ph_all_current_variables(inp_file_name, rpt_File, binary_File, nPumpCurves, xCurves_inc, Current_Vars.yPumpCurves, pumpCurveIndices, nPI, nPU, nV, nMP, mod_MP, indMP, nJ, nR, nT, nJ_Dem, ind_J_Dem, nDemPat, T, nSetCtrls, Current_Vars, Opt, Setting_Controls_Info, ph, lang);
+        gx_dec = run_whole_simulation_calibration(patternStep, hydStep, T, nJ, nR, nT, nJ_Dem, 
+                    nDM, nWLM,nPM, nFM, nFM_avg, nDemPat, m, all_demands_nodes_rows, wlm_positions, 
+                    pm_positions, fm_positions, fm_avg_positions, ind_J_Dem, ph, lang);
+        xCurves_inc[i][j+1] = new_value;
+        }
 
-                col_index = m_pat*nDemPat*T + m_bd*nJ_Dem + i*2+j;
+
+                col_index = m_pat*nDemPat*T + m_bd*SENSEI_NBD + i*2+j;
 
                 double suma = 0;
                 for (int k = 0; k < m*T; k++) {
-                    derivative = (gx_inc[k]-gx[k])/act;
+                    derivative = (gx_dec != NULL) ? (gx_inc[k]-gx_dec[k])/(2*act) : (gx_inc[k]-gx[k])/act;  /* [v4b] */
                     if (fabs(derivative) > 0.0001) {  //Si la derivada no es cero, la ponemos como non-zero en la jacobiana
                         suma += fabs(derivative);
                         ((int*)J_triplet->i)[J_triplet->nnz] = k;  // Fila
@@ -4490,6 +5457,7 @@ cholmod_sparse* compute_Jacobian_calibration(int* columns, long patternStep, lon
                     }
                 }
 
+                if (gx_dec != NULL) { free(gx_dec); gx_dec = NULL; }  /* [v4b] */
                 if (suma < 0.1){  //Si toda la columna es nula (o casi), forzamos que el elemento (fila = col_index, columna = col_index) de J sea 0.0001 para evitar columnas nulas
                     //printf("Dentro de IF \n\n");
                     ((int*)J_triplet->i)[J_triplet->nnz] = col_index;  // Fila
@@ -4555,12 +5523,23 @@ cholmod_sparse* compute_Jacobian_calibration(int* columns, long patternStep, lon
                 gx_inc = run_whole_simulation_calibration(patternStep, hydStep, T, nJ, nR, nT, nJ_Dem, 
                     nDM, nWLM,nPM, nFM, nFM_avg, nDemPat, m, all_demands_nodes_rows, wlm_positions, 
                     pm_positions, fm_positions, fm_avg_positions, ind_J_Dem, ph, lang);
+        double* gx_dec = NULL;  /* [v4b] bloque Y */
+        if (sensei_cal_central() && (sensei_y_dec_ok(Current_Vars.xPumpCurves[i], yCurves_inc[i], j, old_value - act))) {
+        yCurves_inc[i][j] = old_value - act;
+        edit_ph_all_current_variables(inp_file_name, rpt_File, binary_File, nPumpCurves, Current_Vars.xPumpCurves, yCurves_inc, pumpCurveIndices, nPI, nPU, nV, nMP, mod_MP, indMP, nJ, nR, nT, nJ_Dem, ind_J_Dem, nDemPat, T, nSetCtrls, Current_Vars, Opt, Setting_Controls_Info, ph, lang);
+        gx_dec = run_whole_simulation_calibration(patternStep, hydStep, T, nJ, nR, nT, nJ_Dem, 
+                    nDM, nWLM,nPM, nFM, nFM_avg, nDemPat, m, all_demands_nodes_rows, wlm_positions, 
+                    pm_positions, fm_positions, fm_avg_positions, ind_J_Dem, ph, lang);
+        yCurves_inc[i][j] = new_value;
+        }
+        if (sensei_cal_yrestore()) yCurves_inc[i][j] = old_value;  /* [v4b] */
 
-                col_index = m_pat*nDemPat*T + m_bd*nJ_Dem + m_pcX*2*nPumpCurves + i*3+j;
+
+                col_index = m_pat*nDemPat*T + m_bd*SENSEI_NBD + m_pcX*2*nPumpCurves + i*3+j;
 
                 double suma = 0;
                 for (int k = 0; k < m*T; k++) {
-                    derivative = (gx_inc[k]-gx[k])/act;
+                    derivative = (gx_dec != NULL) ? (gx_inc[k]-gx_dec[k])/(2*act) : (gx_inc[k]-gx[k])/act;  /* [v4b] */
                     if (fabs(derivative) > 0.0001) {  //Si la derivada no es cero, la ponemos como non-zero en la jacobiana
                         suma += fabs(derivative);
                         ((int*)J_triplet->i)[J_triplet->nnz] = k;  // Fila
@@ -4570,6 +5549,7 @@ cholmod_sparse* compute_Jacobian_calibration(int* columns, long patternStep, lon
                     }
                 }
 
+                if (gx_dec != NULL) { free(gx_dec); gx_dec = NULL; }  /* [v4b] */
                 if (suma < 0.1){  //Si toda la columna es nula (o casi), forzamos que el elemento (fila = col_index, columna = col_index) de J sea 0.0001 para evitar columnas nulas
                     //printf("Dentro de IF \n\n");
                     ((int*)J_triplet->i)[J_triplet->nnz] = col_index;  // Fila
@@ -4626,13 +5606,24 @@ cholmod_sparse* compute_Jacobian_calibration(int* columns, long patternStep, lon
             gx_inc = run_whole_simulation_calibration(patternStep, hydStep, T, nJ, nR, nT, nJ_Dem, 
                 nDM, nWLM,nPM, nFM, nFM_avg, nDemPat, m, all_demands_nodes_rows, wlm_positions, 
                 pm_positions, fm_positions, fm_avg_positions, ind_J_Dem, ph, lang);
+        double* gx_dec = NULL;  /* [v4b] bloque valv */
+        if (sensei_cal_central() && (old_value - act >= 0)) {
+        valves_settings_inc[i] = old_value - act;
+        edit_ph_valves_settings(nPI, nPU, nV, valves_settings_inc, ph);
+        edit_ph_setting_controls(nSetCtrls, valves_settings_inc, Setting_Controls_Info, ph);
+        gx_dec = run_whole_simulation_calibration(patternStep, hydStep, T, nJ, nR, nT, nJ_Dem, 
+                nDM, nWLM,nPM, nFM, nFM_avg, nDemPat, m, all_demands_nodes_rows, wlm_positions, 
+                pm_positions, fm_positions, fm_avg_positions, ind_J_Dem, ph, lang);
+        valves_settings_inc[i] = new_value;
+        }
 
-            col_index = m_pat*nDemPat*T + m_bd*nJ_Dem + m_pcX*2*nPumpCurves + 
+
+            col_index = m_pat*nDemPat*T + m_bd*SENSEI_NBD + m_pcX*2*nPumpCurves + 
                 m_pcY*3*nPumpCurves + i;
 
             double suma = 0;
             for (int k = 0; k < m*T; k++) {
-                derivative = (gx_inc[k]-gx[k])/act;
+                derivative = (gx_dec != NULL) ? (gx_inc[k]-gx_dec[k])/(2*act) : (gx_inc[k]-gx[k])/act;  /* [v4b] */
                 if (fabs(derivative) > 0.0001) {  //Si la derivada no es cero, la ponemos como non-zero en la jacobiana
                     suma += fabs(derivative);
                     ((int*)J_triplet->i)[J_triplet->nnz] = k;  // Fila
@@ -4642,7 +5633,8 @@ cholmod_sparse* compute_Jacobian_calibration(int* columns, long patternStep, lon
                 }
             }
 
-            if (suma < 0.1){  //Si toda la columna es nula (o casi), forzamos que el elemento (fila = col_index, columna = col_index) de J sea 0.0001 para evitar columnas nulas
+            if (gx_dec != NULL) { free(gx_dec); gx_dec = NULL; }  /* [v4b] */
+                if (suma < 0.1){  //Si toda la columna es nula (o casi), forzamos que el elemento (fila = col_index, columna = col_index) de J sea 0.0001 para evitar columnas nulas
                 //printf("Dentro de IF \n\n");
                 ((int*)J_triplet->i)[J_triplet->nnz] = col_index;  // Fila
                 ((int*)J_triplet->j)[J_triplet->nnz] = col_index;  // Columna
@@ -4682,13 +5674,22 @@ cholmod_sparse* compute_Jacobian_calibration(int* columns, long patternStep, lon
                 gx_inc = run_whole_simulation_calibration(patternStep, hydStep, T, nJ, nR, nT, nJ_Dem, 
                     nDM, nWLM,nPM, nFM, nFM_avg, nDemPat, m, all_demands_nodes_rows, wlm_positions, 
                     pm_positions, fm_positions, fm_avg_positions, ind_J_Dem, ph, lang);
+        double* gx_dec = NULL;  /* [v4b] bloque ir_MP */
+        if (sensei_cal_central() && (old_value - act > 0)) {
+        EN_setlinkvalue(ph, indMP[i], EN_ROUGHNESS, old_value - act);
+        gx_dec = run_whole_simulation_calibration(patternStep, hydStep, T, nJ, nR, nT, nJ_Dem, 
+                    nDM, nWLM,nPM, nFM, nFM_avg, nDemPat, m, all_demands_nodes_rows, wlm_positions, 
+                    pm_positions, fm_positions, fm_avg_positions, ind_J_Dem, ph, lang);
+        
+        }
 
-                col_index = m_pat*nDemPat*T + m_bd*nJ_Dem + m_pcX*2*nPumpCurves +
+
+                col_index = m_pat*nDemPat*T + m_bd*SENSEI_NBD + m_pcX*2*nPumpCurves +
                     m_pcY*3*nPumpCurves + m_set*nV + i;
 
                 double suma = 0;
                 for (int k = 0; k < m*T; k++) {
-                    derivative = (gx_inc[k]-gx[k])/act;
+                    derivative = (gx_dec != NULL) ? (gx_inc[k]-gx_dec[k])/(2*act) : (gx_inc[k]-gx[k])/act;  /* [v4b] */
                     if (fabs(derivative) > 0.0001) {  //Si la derivada no es cero, la ponemos como non-zero en la jacobiana
                         suma += fabs(derivative);
                         ((int*)J_triplet->i)[J_triplet->nnz] = k;  // Fila
@@ -4698,6 +5699,7 @@ cholmod_sparse* compute_Jacobian_calibration(int* columns, long patternStep, lon
                     }
                 }
 
+                if (gx_dec != NULL) { free(gx_dec); gx_dec = NULL; }  /* [v4b] */
                 if (suma < 0.1){  //Si toda la columna es nula (o casi), forzamos que el elemento (fila = col_index, columna = col_index) de J sea 0.0001 para evitar columnas nulas
                     //printf("Dentro de IF \n\n");
                     ((int*)J_triplet->i)[J_triplet->nnz] = col_index;  // Fila
@@ -4727,13 +5729,22 @@ cholmod_sparse* compute_Jacobian_calibration(int* columns, long patternStep, lon
                 gx_inc = run_whole_simulation_calibration(patternStep, hydStep, T, nJ, nR, nT, nJ_Dem, 
                     nDM, nWLM,nPM, nFM, nFM_avg, nDemPat, m, all_demands_nodes_rows, wlm_positions, 
                     pm_positions, fm_positions, fm_avg_positions, ind_J_Dem, ph, lang);
+        double* gx_dec = NULL;  /* [v4b] bloque ir_all */
+        if (sensei_cal_central() && (old_value - act > 0)) {
+        EN_setlinkvalue(ph, i+1, EN_ROUGHNESS, old_value - act);
+        gx_dec = run_whole_simulation_calibration(patternStep, hydStep, T, nJ, nR, nT, nJ_Dem, 
+                    nDM, nWLM,nPM, nFM, nFM_avg, nDemPat, m, all_demands_nodes_rows, wlm_positions, 
+                    pm_positions, fm_positions, fm_avg_positions, ind_J_Dem, ph, lang);
+        
+        }
 
-                col_index = m_pat*nDemPat*T + m_bd*nJ_Dem + m_pcX*2*nPumpCurves +
+
+                col_index = m_pat*nDemPat*T + m_bd*SENSEI_NBD + m_pcX*2*nPumpCurves +
                     m_pcY*3*nPumpCurves + m_set*nV + i;
 
                 double suma = 0;
                 for (int k = 0; k < m*T; k++) {
-                    derivative = (gx_inc[k]-gx[k])/act;
+                    derivative = (gx_dec != NULL) ? (gx_inc[k]-gx_dec[k])/(2*act) : (gx_inc[k]-gx[k])/act;  /* [v4b] */
                     if (fabs(derivative) > 0.0001) {  //Si la derivada no es cero, la ponemos como non-zero en la jacobiana
                         suma += fabs(derivative);
                         ((int*)J_triplet->i)[J_triplet->nnz] = k;  // Fila
@@ -4743,6 +5754,7 @@ cholmod_sparse* compute_Jacobian_calibration(int* columns, long patternStep, lon
                     }
                 }
 
+                if (gx_dec != NULL) { free(gx_dec); gx_dec = NULL; }  /* [v4b] */
                 if (suma < 0.1){  //Si toda la columna es nula (o casi), forzamos que el elemento (fila = col_index, columna = col_index) de J sea 0.0001 para evitar columnas nulas
                     //printf("Dentro de IF \n\n");
                     ((int*)J_triplet->i)[J_triplet->nnz] = col_index;  // Fila
@@ -4792,13 +5804,25 @@ cholmod_sparse* compute_Jacobian_calibration(int* columns, long patternStep, lon
             gx_inc = run_whole_simulation_calibration(patternStep, hydStep, T, nJ, nR, nT, nJ_Dem, 
                 nDM, nWLM,nPM, nFM, nFM_avg, nDemPat, m, all_demands_nodes_rows, wlm_positions, 
                 pm_positions, fm_positions, fm_avg_positions, ind_J_Dem, ph, lang);
+        double* gx_dec = NULL;  /* [v4b] bloque DW */
+        if (sensei_cal_central() && (old_value - act > 0)) {
+        common_DW_coefs_inc[i] = old_value - act;
+        if (roughness_coefficients_inc != NULL) { free(roughness_coefficients_inc); roughness_coefficients_inc = NULL; }
+        roughness_coefficients_inc = convert_roughness_coefs_from_DW_to_HW(nPI, nCP, common_DW_coefs_inc, Clusters_Pipes_Info, ph);
+        edit_ph_roughness_coefficients(nPI, nMP, mod_MP, indMP, roughness_coefficients_inc, ph);
+        gx_dec = run_whole_simulation_calibration(patternStep, hydStep, T, nJ, nR, nT, nJ_Dem, 
+                nDM, nWLM,nPM, nFM, nFM_avg, nDemPat, m, all_demands_nodes_rows, wlm_positions, 
+                pm_positions, fm_positions, fm_avg_positions, ind_J_Dem, ph, lang);
+        common_DW_coefs_inc[i] = new_value;
+        }
 
-            col_index = m_pat*nDemPat*T + m_bd*nJ_Dem + m_pcX*2*nPumpCurves + m_pcY*3*nPumpCurves +
+
+            col_index = m_pat*nDemPat*T + m_bd*SENSEI_NBD + m_pcX*2*nPumpCurves + m_pcY*3*nPumpCurves +
                 m_set*nV + m_ir*((1-mod_MP)*nPI + mod_MP*nMP) + i;
 
             double suma = 0;
             for (int k = 0; k < m*T; k++) {
-                derivative = (gx_inc[k]-gx[k])/act;
+                derivative = (gx_dec != NULL) ? (gx_inc[k]-gx_dec[k])/(2*act) : (gx_inc[k]-gx[k])/act;  /* [v4b] */
                 if (fabs(derivative) > 0.0001) {  //Si la derivada no es cero, la ponemos como non-zero en la jacobiana
                     suma += fabs(derivative);
                     ((int*)J_triplet->i)[J_triplet->nnz] = k;  // Fila
@@ -4808,7 +5832,8 @@ cholmod_sparse* compute_Jacobian_calibration(int* columns, long patternStep, lon
                 }
             }
 
-            if (suma < 0.1){  //Si toda la columna es nula (o casi), forzamos que el elemento (fila = col_index, columna = col_index) de J sea 0.0001 para evitar columnas nulas
+            if (gx_dec != NULL) { free(gx_dec); gx_dec = NULL; }  /* [v4b] */
+                if (suma < 0.1){  //Si toda la columna es nula (o casi), forzamos que el elemento (fila = col_index, columna = col_index) de J sea 0.0001 para evitar columnas nulas
                 //printf("Dentro de IF \n\n");
                 ((int*)J_triplet->i)[J_triplet->nnz] = col_index;  // Fila
                 ((int*)J_triplet->j)[J_triplet->nnz] = col_index;  // Columna
@@ -4869,8 +5894,20 @@ cholmod_sparse* compute_Jacobian_calibration(int* columns, long patternStep, lon
             gx_inc = run_whole_simulation_calibration(patternStep, hydStep, T, nJ, nR, nT, nJ_Dem, 
                 nDM, nWLM,nPM, nFM, nFM_avg, nDemPat, m, all_demands_nodes_rows, wlm_positions, 
                 pm_positions, fm_positions, fm_avg_positions, ind_J_Dem, ph, lang);
+        double* gx_dec = NULL;  /* [v4b] bloque HW */
+        if (sensei_cal_central() && (old_value - act > 0)) {
+        common_HW_coefs_inc[i] = old_value - act;
+        if (roughness_coefficients_inc != NULL) { free(roughness_coefficients_inc); roughness_coefficients_inc = NULL; }
+        roughness_coefficients_inc = extend_common_roughness_coefs_to_all_pipes(nPI, nCP, common_HW_coefs_inc, Clusters_Pipes_Info, ph);
+        edit_ph_roughness_coefficients(nPI, nMP, mod_MP, indMP, roughness_coefficients_inc, ph);
+        gx_dec = run_whole_simulation_calibration(patternStep, hydStep, T, nJ, nR, nT, nJ_Dem, 
+                nDM, nWLM,nPM, nFM, nFM_avg, nDemPat, m, all_demands_nodes_rows, wlm_positions, 
+                pm_positions, fm_positions, fm_avg_positions, ind_J_Dem, ph, lang);
+        common_HW_coefs_inc[i] = new_value;
+        }
 
-            col_index = m_pat*nDemPat*T + m_bd*nJ_Dem + m_pcX*2*nPumpCurves + m_pcY*3*nPumpCurves +
+
+            col_index = m_pat*nDemPat*T + m_bd*SENSEI_NBD + m_pcX*2*nPumpCurves + m_pcY*3*nPumpCurves +
                 m_set*nV + m_ir*((1-mod_MP)*nPI + mod_MP*nMP) + m_cr_DW*nCP + i;
             
             // for (int kk = 0; kk < m*T; kk++){
@@ -4881,7 +5918,7 @@ cholmod_sparse* compute_Jacobian_calibration(int* columns, long patternStep, lon
 
             double suma = 0;
             for (int k = 0; k < m*T; k++) {
-                derivative = (gx_inc[k]-gx[k])/act;
+                derivative = (gx_dec != NULL) ? (gx_inc[k]-gx_dec[k])/(2*act) : (gx_inc[k]-gx[k])/act;  /* [v4b] */
                 if (fabs(derivative) > 0.0001) {  //Si la derivada no es cero, la ponemos como non-zero en la jacobiana
                     suma += fabs(derivative);
                     ((int*)J_triplet->i)[J_triplet->nnz] = k;  // Fila
@@ -4891,7 +5928,8 @@ cholmod_sparse* compute_Jacobian_calibration(int* columns, long patternStep, lon
                 }
             }
 
-            if (suma < 0.1){  //Si toda la columna es nula (o casi), forzamos que el elemento (fila = col_index, columna = col_index) de J sea 0.0001 para evitar columnas nulas
+            if (gx_dec != NULL) { free(gx_dec); gx_dec = NULL; }  /* [v4b] */
+                if (suma < 0.1){  //Si toda la columna es nula (o casi), forzamos que el elemento (fila = col_index, columna = col_index) de J sea 0.0001 para evitar columnas nulas
                 //printf("Dentro de IF \n\n");
                 ((int*)J_triplet->i)[J_triplet->nnz] = col_index;  // Fila
                 ((int*)J_triplet->j)[J_triplet->nnz] = col_index;  // Columna
@@ -4935,13 +5973,22 @@ cholmod_sparse* compute_Jacobian_calibration(int* columns, long patternStep, lon
             gx_inc = run_whole_simulation_calibration(patternStep, hydStep, T, nJ, nR, nT, nJ_Dem, 
                 nDM, nWLM,nPM, nFM, nFM_avg, nDemPat, m, all_demands_nodes_rows, wlm_positions, 
                 pm_positions, fm_positions, fm_avg_positions, ind_J_Dem, ph, lang);
+        double* gx_dec = NULL;  /* [v4b] bloque itl */
+        if (sensei_cal_central() && (old_value - act >= min_tank_levels[i] && old_value - act <= max_tank_levels[i])) {
+        EN_setnodevalue(ph, nJ+nR+i+1, EN_TANKLEVEL, old_value - act);
+        gx_dec = run_whole_simulation_calibration(patternStep, hydStep, T, nJ, nR, nT, nJ_Dem, 
+                nDM, nWLM,nPM, nFM, nFM_avg, nDemPat, m, all_demands_nodes_rows, wlm_positions, 
+                pm_positions, fm_positions, fm_avg_positions, ind_J_Dem, ph, lang);
+        
+        }
 
-            col_index = m_pat*nDemPat*T + m_bd*nJ_Dem + m_pcX*2*nPumpCurves + m_pcY*3*nPumpCurves +
+
+            col_index = m_pat*nDemPat*T + m_bd*SENSEI_NBD + m_pcX*2*nPumpCurves + m_pcY*3*nPumpCurves +
                 m_set*nV + m_ir*((1-mod_MP)*nPI + mod_MP*nMP) + m_cr_DW*nCP + m_cr_HW*nCP + i;
 
             double suma = 0;
             for (int k = 0; k < m*T; k++) {
-                derivative = (gx_inc[k]-gx[k])/act;
+                derivative = (gx_dec != NULL) ? (gx_inc[k]-gx_dec[k])/(2*act) : (gx_inc[k]-gx[k])/act;  /* [v4b] */
                 if (fabs(derivative) > 0.0001) {  //Si la derivada no es cero, la ponemos como non-zero en la jacobiana
                     suma += fabs(derivative);
                     ((int*)J_triplet->i)[J_triplet->nnz] = k;  // Fila
@@ -4951,7 +5998,8 @@ cholmod_sparse* compute_Jacobian_calibration(int* columns, long patternStep, lon
                 }
             }
 
-            if (suma < 0.1){  //Si toda la columna es nula (o casi), forzamos que el elemento (fila = col_index, columna = col_index) de J sea 0.0001 para evitar columnas nulas
+            if (gx_dec != NULL) { free(gx_dec); gx_dec = NULL; }  /* [v4b] */
+                if (suma < 0.1){  //Si toda la columna es nula (o casi), forzamos que el elemento (fila = col_index, columna = col_index) de J sea 0.0001 para evitar columnas nulas
                 //printf("Dentro de IF \n\n");
                 ((int*)J_triplet->i)[J_triplet->nnz] = col_index;  // Fila
                 ((int*)J_triplet->j)[J_triplet->nnz] = col_index;  // Columna
@@ -4989,14 +6037,23 @@ cholmod_sparse* compute_Jacobian_calibration(int* columns, long patternStep, lon
             gx_inc = run_whole_simulation_calibration(patternStep, hydStep, T, nJ, nR, nT, nJ_Dem, 
                 nDM, nWLM,nPM, nFM, nFM_avg, nDemPat, m, all_demands_nodes_rows, wlm_positions, 
                 pm_positions, fm_positions, fm_avg_positions, ind_J_Dem, ph, lang);
+        double* gx_dec = NULL;  /* [v4b] bloque td */
+        if (sensei_cal_central() && (old_value - act > 0)) {
+        EN_setnodevalue(ph, nJ+nR+i+1, EN_TANKDIAM, old_value - act);
+        gx_dec = run_whole_simulation_calibration(patternStep, hydStep, T, nJ, nR, nT, nJ_Dem, 
+                nDM, nWLM,nPM, nFM, nFM_avg, nDemPat, m, all_demands_nodes_rows, wlm_positions, 
+                pm_positions, fm_positions, fm_avg_positions, ind_J_Dem, ph, lang);
+        
+        }
 
-            col_index = m_pat*nDemPat*T + m_bd*nJ_Dem + m_pcX*2*nPumpCurves + m_pcY*3*nPumpCurves +
+
+            col_index = m_pat*nDemPat*T + m_bd*SENSEI_NBD + m_pcX*2*nPumpCurves + m_pcY*3*nPumpCurves +
                 m_set*nV + m_ir*((1-mod_MP)*nPI + mod_MP*nMP) + m_cr_DW*nCP + 
                 m_cr_HW*nCP + m_itl*nT + i;
 
             double suma = 0;
             for (int k = 0; k < m*T; k++) {
-                derivative = (gx_inc[k]-gx[k])/act;
+                derivative = (gx_dec != NULL) ? (gx_inc[k]-gx_dec[k])/(2*act) : (gx_inc[k]-gx[k])/act;  /* [v4b] */
                 if (fabs(derivative) > 0.0001) {  //Si la derivada no es cero, la ponemos como non-zero en la jacobiana
                     suma += fabs(derivative);
                     ((int*)J_triplet->i)[J_triplet->nnz] = k;  // Fila
@@ -5006,7 +6063,8 @@ cholmod_sparse* compute_Jacobian_calibration(int* columns, long patternStep, lon
                 }
             }
 
-            if (suma < 0.1){  //Si toda la columna es nula (o casi), forzamos que el elemento (fila = col_index, columna = col_index) de J sea 0.0001 para evitar columnas nulas
+            if (gx_dec != NULL) { free(gx_dec); gx_dec = NULL; }  /* [v4b] */
+                if (suma < 0.1){  //Si toda la columna es nula (o casi), forzamos que el elemento (fila = col_index, columna = col_index) de J sea 0.0001 para evitar columnas nulas
                 //printf("Dentro de IF \n\n");
                 ((int*)J_triplet->i)[J_triplet->nnz] = col_index;  // Fila
                 ((int*)J_triplet->j)[J_triplet->nnz] = col_index;  // Columna
@@ -5261,6 +6319,11 @@ cholmod_dense* solve_Levenberg_Marquardt_equation(int num_unknowns, cholmod_spar
     cholmod_sparse* sqrt_weighted_J_T = cholmod_transpose(sqrt_weighted_J, 1, c);  //J^t*sqrt(W)
 
     cholmod_sparse* U = cholmod_ssmult(sqrt_weighted_J_T, sqrt_weighted_J, 1, 1, 1, c);  //U = J^t*W*J
+    if (sensei_prior_L != NULL && sensei_prior_n == num_unknowns) {  /* [v4c] U = G + Lambda */
+        cholmod_sparse* U_p = add_regularization_term(1.0, num_unknowns, sensei_prior_L, U, c, lang);
+        cholmod_free_sparse(&U, c);
+        U = U_p;
+    }
     
     //save_dense_matrix_to_txt(U, "U.txt", c);
 
@@ -5308,6 +6371,10 @@ cholmod_dense* solve_Levenberg_Marquardt_equation(int num_unknowns, cholmod_spar
     cholmod_dense* b = cholmod_zeros(num_unknowns, 1, CHOLMOD_REAL, c);  //Definimos b
 
     cholmod_sdmult(sqrt_weighted_J, 1, alpha, beta, sqrt_weighted_residuals, b, c); //b = J^t*W*(z-g(x))
+    if (sensei_prior_G != NULL && sensei_prior_n == num_unknowns) {  /* [v4c] b -= Lambda (theta - theta0) */
+        double* sensei_bx = (double*) b->x;
+        for (int i = 0; i < num_unknowns; i++) sensei_bx[i] -= sensei_prior_G[i];
+    }
 
     //system("pause");
 
@@ -5374,9 +6441,11 @@ cholmod_sparse* add_regularization_term(double lambda, int num_unknowns, double*
     if (required_nz > nzmax) {
         size_t new_nzmax = required_nz + 8;
 
-        T->i = cholmod_realloc(new_nzmax, sizeof(int), T->i, &T->nzmax, c);
-        T->j = cholmod_realloc(new_nzmax, sizeof(int), T->j, &T->nzmax, c);
-        T->x = cholmod_realloc(new_nzmax, sizeof(double), T->x, &T->nzmax, c);
+        size_t sensei_n1 = T->nzmax, sensei_n2 = T->nzmax, sensei_n3 = T->nzmax;  /* [v4c] un contador por vector */
+        T->i = cholmod_realloc(new_nzmax, sizeof(int), T->i, &sensei_n1, c);
+        T->j = cholmod_realloc(new_nzmax, sizeof(int), T->j, &sensei_n2, c);
+        T->x = cholmod_realloc(new_nzmax, sizeof(double), T->x, &sensei_n3, c);
+        T->nzmax = sensei_n1;
 
         if (!T->i || !T->j || !T->x) {
             if (lang == 0) printf("\033[0;31mError al reservar memoria para el triplet.\033[0m\n");
@@ -5584,7 +6653,7 @@ void compute_provisional_variables_calibration(double omega, int num_unknowns,
         for (int i = 0; i < nPumpCurves; i++){
             Prov_Vars->xPumpCurves[i][0] = 0;
             for (int j = 0; j < 2; j++){
-                index = m_pat*nDemPat*T + m_bd*nJ_Dem + i*2+j;
+                index = m_pat*nDemPat*T + m_bd*SENSEI_NBD + i*2+j;
                 Prov_Vars->xPumpCurves[i][j+1] = Current_Vars.xPumpCurves[i][j+1] + omega*delta_x_data[index];
                 //CONTROL  (la coord. x de un punto no puede ser menor que la del punto anterior)
                 if (Prov_Vars->xPumpCurves[i][j+1] <= Prov_Vars->xPumpCurves[i][j]){  
@@ -5609,7 +6678,7 @@ void compute_provisional_variables_calibration(double omega, int num_unknowns,
     if (m_pcY == 1){
         for (int i = 0; i < nPumpCurves; i++){
             for (int j = 0; j < 3; j++){
-                index = m_pat*nDemPat*T + m_bd*nJ_Dem + m_pcX*2*nPumpCurves + i*3+j;
+                index = m_pat*nDemPat*T + m_bd*SENSEI_NBD + m_pcX*2*nPumpCurves + i*3+j;
                 Prov_Vars->yPumpCurves[i][j] = Current_Vars.yPumpCurves[i][j] + omega*delta_x_data[index];
                 //CONTROL: 
                 if (j == 0){  //El head a flujo 0 no puede ser "muy pequeño" (es el primer punto)
@@ -5645,7 +6714,25 @@ void compute_provisional_variables_calibration(double omega, int num_unknowns,
     }
 
 
+    if ((m_pcX == 1 || m_pcY == 1) && sensei_cal_curvecheck()) {  /* [v4a] */
+        for (int i = 0; i < nPumpCurves; i++) {
+            double *qx = (m_pcX == 1) ? Prov_Vars->xPumpCurves[i] : Current_Vars.xPumpCurves[i];
+            double *hy = (m_pcY == 1) ? Prov_Vars->yPumpCurves[i] : Current_Vars.yPumpCurves[i];
+            if (!sensei_curve_ok(qx, hy)) {
+                fprintf(stderr, "[v4a] curva %d provisional no valida para EPANET "
+                    "(Q %.4g %.4g %.4g | H %.4g %.4g %.4g): se mantiene la actual\n",
+                    i + 1, qx[0], qx[1], qx[2], hy[0], hy[1], hy[2]);
+                for (int j = 0; j < 3; j++) {
+                    if (m_pcX == 1) Prov_Vars->xPumpCurves[i][j] = Current_Vars.xPumpCurves[i][j];
+                    if (m_pcY == 1) Prov_Vars->yPumpCurves[i][j] = Current_Vars.yPumpCurves[i][j];
+                }
+            }
+        }
+    }
+
     if (m_pat == 1){
+        if (sensei_cal_patproj())  /* [v5a] paso compensado: media 0 por patron */
+            sensei_patproj_step(delta_x_data, T, nDemPat, omega, Current_Vars.demand_patterns);
         for (int t = 0; t < T; t++){
             for (int i = 0; i < nDemPat; i++){
                 Prov_Vars->demand_patterns[t][i] = Current_Vars.demand_patterns[t][i] + omega*delta_x_data[i+t*nDemPat];
@@ -5661,8 +6748,13 @@ void compute_provisional_variables_calibration(double omega, int num_unknowns,
 
         for (int i = 0; i < nJ_Dem; i++){
 
-            index = m_pat*(nDemPat*T) + i;
-            
+            int sensei_bp = (sensei_cal_bddma() && sensei_bd_pat) ? sensei_bd_pat[i] : i;  /* [v5b] */
+            index = m_pat*(nDemPat*T) + (sensei_bp < 0 ? 0 : sensei_bp);
+
+            if (sensei_cal_bddma())  /* [v5b] b_j <- b_j (1 + d_p) */
+                Prov_Vars->base_demands[i] = (sensei_bp < 0) ? Current_Vars.base_demands[i]
+                    : Current_Vars.base_demands[i]*(1.0 + omega*delta_x_data[index]);
+            else
             Prov_Vars->base_demands[i] = Current_Vars.base_demands[i] + omega*delta_x_data[index];
             //CONTROL
             if (Prov_Vars->base_demands[i] <= 0){ //La demanda base no debe ser negativa (sería nodo de aportación)
@@ -5680,7 +6772,7 @@ void compute_provisional_variables_calibration(double omega, int num_unknowns,
     if (m_set == 1){
         
         for (int i = 0; i < nV; i++){
-            index = m_pat*nDemPat*T + m_bd*nJ_Dem + m_pcX*2*nPumpCurves + m_pcY*3*nPumpCurves + i;
+            index = m_pat*nDemPat*T + m_bd*SENSEI_NBD + m_pcX*2*nPumpCurves + m_pcY*3*nPumpCurves + i;
             Prov_Vars->valves_settings[i] = Current_Vars.valves_settings[i] + omega*delta_x_data[index];
             //CONTROL
             if (Prov_Vars->valves_settings[i] < 0){  //No dejamos que el setting de sea 0 
@@ -5701,7 +6793,7 @@ void compute_provisional_variables_calibration(double omega, int num_unknowns,
     if (m_ir == 1){
         if (mod_MP == 1){
             for (int i = 0; i < nMP; i++){
-                index = m_pat*nDemPat*T + m_bd*nJ_Dem + m_pcX*2*nPumpCurves + 
+                index = m_pat*nDemPat*T + m_bd*SENSEI_NBD + m_pcX*2*nPumpCurves + 
                     m_pcY*3*nPumpCurves + m_set*nV + i;
                 Prov_Vars->roughness_coefficients[i] = Current_Vars.roughness_coefficients[i] + omega*delta_x_data[index];
                 //CONTROL
@@ -5715,7 +6807,7 @@ void compute_provisional_variables_calibration(double omega, int num_unknowns,
             }
         } else {
             for (int i = 0; i < nPI; i++){
-                index = m_pat*nDemPat*T + m_bd*nJ_Dem + m_pcX*2*nPumpCurves + 
+                index = m_pat*nDemPat*T + m_bd*SENSEI_NBD + m_pcX*2*nPumpCurves + 
                     m_pcY*3*nPumpCurves + m_set*nV + i;
                 Prov_Vars->roughness_coefficients[i] = Current_Vars.roughness_coefficients[i] + omega*delta_x_data[index];
                 //CONTROL
@@ -5732,7 +6824,7 @@ void compute_provisional_variables_calibration(double omega, int num_unknowns,
 
     if (m_cr_DW == 1){
         for (int i = 0; i < nCP; i++){
-            index = m_pat*nDemPat*T + m_bd*nJ_Dem + m_pcX*2*nPumpCurves + m_pcY*3*nPumpCurves + 
+            index = m_pat*nDemPat*T + m_bd*SENSEI_NBD + m_pcX*2*nPumpCurves + m_pcY*3*nPumpCurves + 
                 m_set*nV + m_ir*((1-mod_MP)*nPI + mod_MP*nMP) + i;
             Prov_Vars->common_DW_coefs[i] = Current_Vars.common_DW_coefs[i] + omega*delta_x_data[index];
             //CONTROL 
@@ -5763,7 +6855,7 @@ void compute_provisional_variables_calibration(double omega, int num_unknowns,
 
     if (m_cr_HW == 1){
         for (int i = 0; i < nCP; i++){
-            index = m_pat*nDemPat*T + m_bd*nJ_Dem + m_pcX*2*nPumpCurves + m_pcY*3*nPumpCurves + 
+            index = m_pat*nDemPat*T + m_bd*SENSEI_NBD + m_pcX*2*nPumpCurves + m_pcY*3*nPumpCurves + 
                 m_set*nV + m_ir*((1-mod_MP)*nPI + mod_MP*nMP) + m_cr_DW*nCP + i;
             Prov_Vars->common_HW_coefs[i] = Current_Vars.common_HW_coefs[i] + omega*delta_x_data[index];
             //CONTROL 
@@ -5795,7 +6887,7 @@ void compute_provisional_variables_calibration(double omega, int num_unknowns,
 
     if (m_itl == 1){
         for (int i = 0; i < nT; i++){
-            index = m_pat*nDemPat*T + m_bd*nJ_Dem + m_pcX*2*nPumpCurves + m_pcY*3*nPumpCurves + 
+            index = m_pat*nDemPat*T + m_bd*SENSEI_NBD + m_pcX*2*nPumpCurves + m_pcY*3*nPumpCurves + 
                 m_set*nV + m_ir*((1-mod_MP)*nPI + mod_MP*nMP) + m_cr_DW*nCP + m_cr_HW*nCP + i;
             Prov_Vars->init_tank_levels[i] = Current_Vars.init_tank_levels[i] + omega*delta_x_data[index];
             //CONTROL
@@ -5821,7 +6913,7 @@ void compute_provisional_variables_calibration(double omega, int num_unknowns,
     if (m_td == 1){
 
         for (int i = 0; i < nT; i++){
-            index = m_pat*nDemPat*T + m_bd*nJ_Dem + m_pcX*2*nPumpCurves + m_pcY*3*nPumpCurves + 
+            index = m_pat*nDemPat*T + m_bd*SENSEI_NBD + m_pcX*2*nPumpCurves + m_pcY*3*nPumpCurves + 
                 m_set*nV + m_ir*((1-mod_MP)*nPI + mod_MP*nMP) + m_cr_DW*nCP + m_cr_HW*nCP + m_itl*nT + i;
             Prov_Vars->tank_diameters[i] = Current_Vars.tank_diameters[i] + omega*delta_x_data[index];
             
@@ -7002,8 +8094,9 @@ void uncertainty_propagation_calibration(int num_unknowns, int T, int nFM, int n
     //Limpiar los "pseudo-ceros" del flujo (para no desproporcionar los residuos)
     for (int i = 0; i < nFM+nFM_avg; i++){
         for (int t = 0; t < T; t++){
-            if (fabs(gx[m*t-(nFM+nFM_avg)+i]) < 0.1){  
-                gx[m*t-(nFM+nFM_avg)+i] = 0;
+            int sensei_k = sensei_cal_memfix() ? m*(t+1)-(nFM+nFM_avg)+i : m*t-(nFM+nFM_avg)+i;  /* [v4c] */
+            if (sensei_k >= 0 && fabs(gx[sensei_k]) < 0.1){  /* [v4c] nunca fuera del vector */
+                gx[sensei_k] = 0;
             }
         }
     }
@@ -7020,6 +8113,58 @@ void uncertainty_propagation_calibration(int num_unknowns, int T, int nFM, int n
 
     //U = J^t * W * J
     cholmod_sparse *U = cholmod_ssmult(sqrt_weighted_J_T, sqrt_weighted_J, 1, 1, 1, c);  
+    if (sensei_prior_L != NULL && sensei_prior_n == num_unknowns) {  /* [v4c] posterior bayesiana y VCE */
+        cholmod_sparse* U_p = add_regularization_term(1.0, num_unknowns, sensei_prior_L, U, c, lang);
+        cholmod_sparse* Id = cholmod_speye(num_unknowns, num_unknowns, CHOLMOD_REAL, c);
+        cholmod_sparse* Pm = solve_SDP_matricial_system(U_p, Id, c, lang);
+        double trLP = 0;
+        int *pp = (int*) Pm->p, *pi = (int*) Pm->i;
+        double *px = (double*) Pm->x;
+        for (int j = 0; j < num_unknowns; j++) {
+            double d = -1;
+            for (int k = pp[j]; k < pp[j+1]; k++) if (pi[k] == j) { d = px[k]; break; }
+            posterior_sd[j] = (d > 0 && !isinf(d) && !isnan(d)) ? sqrt(d) : 0;
+            if (d > 0) trLP += sensei_prior_L[j] * d;
+            fprintf(stderr, "[v4c] R %d Lambda %.6g P %.6g Rjj %.6f\n", j, sensei_prior_L[j], d, 1.0 - sensei_prior_L[j] * d);
+        }
+        if (sensei_pp_ndp > 0 && sensei_pp_T * sensei_pp_ndp <= num_unknowns)  /* [v5a] sd = sqrt(diag(Pi P Pi)) */
+            sensei_patproj_sd(Pm, sensei_pp_T, sensei_pp_ndp, posterior_sd);
+        int m_eff = 0;
+        for (int k = 0; k < m*T; k++) if (weights_vector[k] > 0) m_eff++;
+        double r_p = num_unknowns - trLP, r_d = m_eff - (num_unknowns - trLP);
+        double s2d = sensei_prior_swse_data / r_d, s2p = sensei_prior_pen / r_p;
+        fprintf(stderr, "[v4c] VCE: m_eff %d n %d tr(Lambda P) %.3f | datos SWSE %.3f redund %.2f s2 %.6g | "
+            "prior %.3f redund %.2f s2 %.6g | alpha %g -> alpha_nuevo %.6g\n",
+            m_eff, num_unknowns, trLP, sensei_prior_swse_data, r_d, s2d, sensei_prior_pen, r_p, s2p,
+            sensei_prior_alpha(), sensei_prior_alpha() * s2d / s2p);
+        if (sensei_prior_grp) {  /* [v5b] VCE por grupo */
+            static const char* sensei_tag[10] = {"PAT", "BD", "X", "Y", "VAL", "IR", "DW", "HW", "ITL", "TD"};
+            double tg[10] = {0}, pg[10] = {0};
+            int ng[10] = {0};
+            for (int j = 0; j < num_unknowns; j++) {
+                int k = sensei_prior_grp[j];
+                if (k < 0 || k > 9) continue;
+                double d = -1;
+                for (int q = pp[j]; q < pp[j+1]; q++) if (pi[q] == j) { d = px[q]; break; }
+                ng[k]++;
+                if (d > 0) tg[k] += sensei_prior_L[j] * d;
+                pg[k] += sensei_prior_pc[j];
+            }
+            for (int k = 0; k < 10; k++) if (ng[k]) {
+                double r = ng[k] - tg[k], s2 = (r > 0) ? pg[k] / r : 0;
+                fprintf(stderr, "[v5b] VCE grupo %s: n %d tr(Lambda P) %.3f pen %.3f redund %.2f s2 %.6g | alpha %g -> alpha_nuevo %.6g\n",
+                    sensei_tag[k], ng[k], tg[k], pg[k], r, s2, sensei_prior_alpha_k(k),
+                    (s2 > 0) ? sensei_prior_alpha_k(k) * s2d / s2 : -1.0);
+            }
+        }
+        cholmod_free_sparse(&U_p, c);
+        cholmod_free_sparse(&Id, c);
+        cholmod_free_sparse(&Pm, c);
+        cholmod_free_sparse(&sqrt_weighted_J, c);
+        cholmod_free_sparse(&sqrt_weighted_J_T, c);
+        cholmod_free_sparse(&U, c);
+        return;
+    }
     // save_dense_matrix_to_txt(U, "U.txt", c);
     // printf("U BIEN! \n\n");
             
@@ -7451,9 +8596,11 @@ void save_posterior_sd_CV_calib_parameters(char* file_name, int T, int nJ_Dem, i
 
     if (m_bd){ //Demandas base
         for (int i = 0; i < nJ_Dem; i++){
-            index = m_pat*nDemPat*T + i;
+            int sensei_bp = (sensei_cal_bddma() && sensei_bd_pat) ? sensei_bd_pat[i] : i;  /* [v5b] */
+            index = m_pat*nDemPat*T + (sensei_bp < 0 ? 0 : sensei_bp);
             fitted = Current_Vars.base_demands[i];
             sd = posterior_sd[index];
+            if (sensei_cal_bddma()) sd = (sensei_bp < 0) ? 0 : fitted * sd;  /* [v5b] sd del multiplicador x base */
             EN_getnodeid(ph, ind_J_Dem[i], element_id);
             if (lang == 0) fprintf(file, "Dem. base; %s; %.4f; %.4f; ", element_id, fitted, sd);
             else fprintf(file, "Base dem.; %s; %.4f; %.4f; ", element_id, fitted, sd);
@@ -7472,7 +8619,7 @@ void save_posterior_sd_CV_calib_parameters(char* file_name, int T, int nJ_Dem, i
             EN_getcurveid(ph, pumpCurveIndices[i], element_id);
             fprintf(file, "Coord. x0; %s; 0; -; - \n", element_id, fitted, sd);
             for (int j = 0; j < 2; j++){
-                index = m_pat*nDemPat*T + m_bd*nJ_Dem + 2*i+j;
+                index = m_pat*nDemPat*T + m_bd*SENSEI_NBD + 2*i+j;
                 fitted = Current_Vars.xPumpCurves[i][j+1];
                 sd = posterior_sd[index];
                 fprintf(file, "Coord. x%d; %s; %.4f; %.4f; ", j+1, element_id, fitted, sd);
@@ -7491,7 +8638,7 @@ void save_posterior_sd_CV_calib_parameters(char* file_name, int T, int nJ_Dem, i
         for (int i = 0; i < nPumpCurves; i++){
             EN_getcurveid(ph, pumpCurveIndices[i], element_id);
             for (int j = 0; j < 3; j++){
-                index = m_pat*nDemPat*T + m_bd*nJ_Dem + m_pcX*2*nPumpCurves + 3*i+j;
+                index = m_pat*nDemPat*T + m_bd*SENSEI_NBD + m_pcX*2*nPumpCurves + 3*i+j;
                 fitted = Current_Vars.yPumpCurves[i][j];
                 sd = posterior_sd[index];
                 fprintf(file, "Coord. y%d; %s; %.4f; %.4f; ", j, element_id, fitted, sd);
@@ -7509,7 +8656,7 @@ void save_posterior_sd_CV_calib_parameters(char* file_name, int T, int nJ_Dem, i
 
     if (m_set){ //Setting de valvulas
         for (int i = 0; i < nV; i++){
-            index = m_pat*nDemPat*T + m_bd*nJ_Dem + m_pcX*2*nPumpCurves + m_pcY*3*nPumpCurves + i;
+            index = m_pat*nDemPat*T + m_bd*SENSEI_NBD + m_pcX*2*nPumpCurves + m_pcY*3*nPumpCurves + i;
             fitted = Current_Vars.valves_settings[i];
             sd = posterior_sd[index];
             EN_getlinkid(ph, nPI+nPU+i+1, element_id);
@@ -7531,7 +8678,7 @@ void save_posterior_sd_CV_calib_parameters(char* file_name, int T, int nJ_Dem, i
         if (mod_MP == 0){  //Todas las tuberías
             for (int i = 0; i < nPI; i++){
                 EN_getlinkid(ph, i+1, element_id);
-                index = m_pat*nDemPat*T + m_bd*nJ_Dem + m_pcX*2*nPumpCurves + m_pcY*3*nPumpCurves + 
+                index = m_pat*nDemPat*T + m_bd*SENSEI_NBD + m_pcX*2*nPumpCurves + m_pcY*3*nPumpCurves + 
                     nV + i;
                 fitted = Current_Vars.roughness_coefficients[i];
                 sd = posterior_sd[index];
@@ -7546,7 +8693,7 @@ void save_posterior_sd_CV_calib_parameters(char* file_name, int T, int nJ_Dem, i
         } else { //Solo las "principales"
             for (int i = 0; i < nMP; i++){
                 EN_getlinkid(ph, indMP[i], element_id);
-                index = m_pat*nDemPat*T + m_bd*nJ_Dem + m_pcX*2*nPumpCurves + m_pcY*3*nPumpCurves +
+                index = m_pat*nDemPat*T + m_bd*SENSEI_NBD + m_pcX*2*nPumpCurves + m_pcY*3*nPumpCurves +
                     nV + i;
                 fitted = Current_Vars.roughness_coefficients[i];
                 sd = posterior_sd[index];
@@ -7566,7 +8713,7 @@ void save_posterior_sd_CV_calib_parameters(char* file_name, int T, int nJ_Dem, i
 
     if (m_cr_DW){ //Coef. de rugosidad común DW para grupos
         for (int i = 0; i < nCP; i++){
-            index = m_pat*nDemPat*T + m_bd*nJ_Dem + m_pcX*2*nPumpCurves + m_pcY*3*nPumpCurves +
+            index = m_pat*nDemPat*T + m_bd*SENSEI_NBD + m_pcX*2*nPumpCurves + m_pcY*3*nPumpCurves +
                 m_set*nV + m_ir*((1-mod_MP)*nPI + mod_MP*nMP) + i;
             fitted = Current_Vars.common_DW_coefs[i];
             sd = posterior_sd[index];
@@ -7585,7 +8732,7 @@ void save_posterior_sd_CV_calib_parameters(char* file_name, int T, int nJ_Dem, i
 
     if (m_cr_HW){ //Coef. de rugosidad común HW para grupos
         for (int i = 0; i < nCP; i++){
-            index = m_pat*nDemPat*T + m_bd*nJ_Dem + m_pcX*2*nPumpCurves + m_pcY*3*nPumpCurves +
+            index = m_pat*nDemPat*T + m_bd*SENSEI_NBD + m_pcX*2*nPumpCurves + m_pcY*3*nPumpCurves +
                 m_set*nV + m_ir*((1-mod_MP)*nPI + mod_MP*nMP) + m_cr_DW*nCP + i;
             fitted = Current_Vars.common_HW_coefs[i];
             sd = posterior_sd[index];
@@ -7604,7 +8751,7 @@ void save_posterior_sd_CV_calib_parameters(char* file_name, int T, int nJ_Dem, i
 
     if (m_itl){ //Nivel inicial de los tanques
         for (int i = 0; i < nT; i++){
-            index = m_pat*nDemPat*T + m_bd*nJ_Dem + m_pcX*2*nPumpCurves + m_pcY*3*nPumpCurves +
+            index = m_pat*nDemPat*T + m_bd*SENSEI_NBD + m_pcX*2*nPumpCurves + m_pcY*3*nPumpCurves +
                 m_set*nV + m_ir*((1-mod_MP)*nPI + mod_MP*nMP) + m_cr_DW*nCP + m_cr_HW*nCP + i;
             fitted = Current_Vars.init_tank_levels[i];
             sd = posterior_sd[index];
@@ -7625,7 +8772,7 @@ void save_posterior_sd_CV_calib_parameters(char* file_name, int T, int nJ_Dem, i
 
     if (m_td){ //Diámetro de los tanques
         for (int i = 0; i < nT; i++){
-            index = m_pat*nDemPat*T + m_bd*nJ_Dem + m_pcX*2*nPumpCurves + m_pcY*3*nPumpCurves +
+            index = m_pat*nDemPat*T + m_bd*SENSEI_NBD + m_pcX*2*nPumpCurves + m_pcY*3*nPumpCurves +
             m_set*nV + m_ir*((1-mod_MP)*nPI + mod_MP*nMP) + m_cr_DW*nCP + m_cr_HW*nCP + m_itl*nT + i;
             fitted = Current_Vars.tank_diameters[i];
             sd = posterior_sd[index];

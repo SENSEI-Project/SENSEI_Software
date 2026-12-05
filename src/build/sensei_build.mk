@@ -1,21 +1,27 @@
 # ===================================================================
 #  SENSEI -- build all programs
 #
-#  Reproduces the toolchain of the distributed executables:
-#  GCC 14.2.0 (MSYS2 MinGW-w64 x86_64), -g, no optimisation, C17.
+#  Reference build of version 2 (the paper's results):
+#  GCC 16.2.0 (MSYS2 MinGW-w64 x86_64), -g -std=gnu17 -march=nocona
+#  -mtune=generic, no optimisation, SuiteSparse 7.8.3 headers, linked
+#  directly against the distributed DLLs placed in libs/.
+#  See BUILD.md and ../DEPENDENCIES.md.
 #
-#  Usage, from 01_source/ :
-#      make            build everything into bin/
-#      make dist       assemble runnable folders with the DLLs
-#      make clean
+#  Usage, from src/ :
+#      make -f build/sensei_build.mk          build everything into bin/
+#      make -f build/sensei_build.mk dist     runnable folders with the DLLs
+#      make -f build/sensei_build.mk clean
 #
-#  Set OPT=-O2 to build optimised. Results may then differ in the last
-#  significant figures from the published tables; see BUILD.md §3.
+#  Set OPT=-O2 to build optimised. The calibration will then differ from
+#  the published one; see BUILD.md sections 3 and 5.
 # ===================================================================
 
-CC      ?= gcc
+# make's built-in default for CC is 'cc'; use gcc unless CC is given
+ifeq ($(origin CC),default)
+  CC := gcc
+endif
 OPT     ?=
-CFLAGS  ?= -g -std=c17 $(OPT)
+CFLAGS  ?= -g -std=gnu17 -march=nocona -mtune=generic $(OPT)
 INCLUDE := -I include
 LIBDIR  := -L libs
 LIBS    := -lsuitesparseconfig -lcholmod -lcolamd -lamd -lccolamd -lcamd \
@@ -59,20 +65,21 @@ $(BIN):
 	mkdir -p $(BIN)
 
 # --- Runnable folders with the runtime DLLs (Windows) ---------------
-MINGW_BIN ?= /mingw64/bin
-RUNTIME_DLLS := libcholmod.dll libamd.dll libcamd.dll libcolamd.dll \
-                libccolamd.dll libsuitesparseconfig.dll libopenblas.dll \
-                libgfortran-5.dll libquadmath-0.dll libgomp-1.dll \
-                libwinpthread-1.dll
+# DLLDIR must hold the full runtime set listed in BUILD.md section 4
+# (the set distributed with the executables).
+DLLDIR ?= libs
+RUNTIME_DLLS := epanet2.dll libcholmod.dll libamd.dll libcamd.dll \
+                libcolamd.dll libccolamd.dll libsuitesparseconfig.dll \
+                libopenblas.dll libgfortran-5.dll libquadmath-0.dll \
+                libgomp-1.dll libwinpthread-1.dll
 
 dist: all
 	@for p in $(foreach p,$(PROGS),$(word 1,$(subst :, ,$(p)))); do \
 	  mkdir -p dist/$$p; \
 	  cp $(BIN)/$$p$(EXT) dist/$$p/; \
-	  cp libs/epanet2.dll dist/$$p/; \
 	  for d in $(RUNTIME_DLLS); do \
-	    [ -f $(MINGW_BIN)/$$d ] && cp $(MINGW_BIN)/$$d dist/$$p/ || \
-	      echo "  missing: $$d (copy it by hand from your MinGW bin)"; \
+	    [ -f $(DLLDIR)/$$d ] && cp $(DLLDIR)/$$d dist/$$p/ || \
+	      echo "  missing: $$d (copy it from the distributed executables)"; \
 	  done; \
 	  echo "dist/$$p ready"; \
 	done

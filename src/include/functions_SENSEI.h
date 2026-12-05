@@ -547,6 +547,65 @@ int compare_ints(const void *a, const void *b);
 // ------------------------------------------------------------------
 
 extern int sensei_interactive;   // -1 not yet resolved, 0 off, 1 on
+
+// ------------------------------------------------------------------
+//  [v2a] Trazas de diagnostico (solo lectura). Inactivas salvo que
+//  SENSEI_TRACE apunte a una carpeta. SENSEI_TRACE_PERIODS = "a" o "a-b"
+//  limita los periodos trazados (por defecto, todos).
+// ------------------------------------------------------------------
+FILE* sensei_trace(void);
+int   sensei_trace_on(int period);
+void  sensei_trace_ctx(const char* fmt, ...);
+void  sensei_trace_sub(const char* fmt, ...);
+long  sensei_trace_begin_sim(int period);
+void  sensei_trace_step(EN_Project ph, long sim, long time);
+int   sensei_inith_flag(int def);   /* [v2b] */
+int   sensei_fdstudy_begin(int period);   /* [v2c] */
+int   sensei_fdstudy_active(void);        /* [v2c] */
+double sensei_fd_eps(double def);              /* [v3a] */
+double sensei_fd_hmin(double act, int kind);   /* [v3a] kind 0 demanda, 1 tanque */
+int    sensei_fd_hmin_set(int kind);           /* [v3a] */
+int    sensei_fd_central(void);                /* [v3a] */
+int   sensei_env_int(const char* name, int def);                 /* [v3b] */
+int   sensei_lm_statefix(void);                                  /* [v3b] */
+void* sensei_ctrl_save(const Ctrl_Links_Summary* s);             /* [v3b] */
+void  sensei_ctrl_restore(Ctrl_Links_Summary* s, void* blob);    /* [v3b] */
+int   sensei_cal_patnorm(void);                                  /* [v4a] */
+int   sensei_cal_curvecheck(void);                               /* [v4a] */
+int   sensei_cal_statefix(void);                                 /* [v4a] */
+int   sensei_curve_ok(const double* q, const double* h);         /* [v4a] */
+int   sensei_cal_central(void);                                  /* [v4b] */
+int   sensei_cal_yrestore(void);                                 /* [v4b] */
+int   sensei_cal_lmfix(void);                                    /* [v4b] */
+double sensei_cal_reltol(void);                                  /* [v4b] */
+int    sensei_cal_prior(void);                                  /* [v4c] */
+int    sensei_cal_memfix(void);                                 /* [v4c] */
+double sensei_prior_alpha(void);                                /* [v4c] */
+double sensei_prior_eval(int* mask, int T, int nDemPat, int nJ_Dem, int nPumpCurves, int nV, int nPI, int nMP, int mod_MP, int nCP, int nT, Calib_Variables V, Calib_Variables S, double* L, double* G, int* ncols);  /* [v4c] */
+void   sensei_prior_clear(void);                                /* [v4c] */
+void   sensei_prior_prepare(int* mask, int T, int nDemPat, int nJ_Dem, int nPumpCurves, int nV, int nPI, int nMP, int mod_MP, int nCP, int nT, Calib_Variables V, Calib_Variables S, int num_unknowns, double swse_data);  /* [v4c] */
+Calib_Variables sensei_cal_seed(Calib_Variables Cur, Options Opt, int T, int nDemPat, int nJ_Dem, int nPumpCurves, int nV, int nPI, int nMP, int mod_MP, int nCP, int nT, int* ind_J_Dem, EN_Project ph);  /* [v4c] */
+void  sensei_cal_patnorm_apply(int T, int nDemPat, int nJ_Dem, int* ind_J_Dem, Calib_Variables* Cur, Options Opt, EN_Project ph, int lang);  /* [v4a] */
+int   sensei_cal_patproj(void);                                  /* [v5a] */
+int   sensei_cal_patsep(void);                                   /* [v5a] */
+int   sensei_cal_bddma(void);                                    /* [v5b] */
+extern int    sensei_emitter_idx;                              /* [v6c] */
+extern double sensei_leak_inst;                                /* [v6c] */
+extern int* sensei_bd_pat;                                       /* [v5b] */
+void  sensei_bddma_init(int nJ_Dem, int* ind_J_Dem, int nDemPat, EN_Project ph);  /* [v5b] */
+double sensei_prior_alpha_k(int k);                              /* [v5b] */
+void  sensei_prior_note_alloc(int n);                            /* [v5b] */
+void  sensei_prior_note_free(void);                              /* [v5b] */
+void  sensei_prior_note(int col, int k, double pen);             /* [v5b] */
+extern int* sensei_prior_grp;                                    /* [v5b] */
+extern double* sensei_prior_pc;                                  /* [v5b] */
+void  sensei_patproj_jacobian(cholmod_triplet* Jt, int rows, int T, int nDemPat, cholmod_common* c);  /* [v5a] */
+void  sensei_patproj_step(double* d, int T, int nDemPat, double omega, double** P);  /* [v5a] */
+void  sensei_patproj_sd(cholmod_sparse* Pm, int T, int nDemPat, double* posterior_sd);  /* [v5a] */
+void  sensei_fdstudy_write(const char* type, int col, double act, double fac,
+                           const double* gx, const double* ginc, const double* gs, int n);  /* [v2c] */
+
+
 void sensei_pause(void);
 #define SENSEI_PAUSE() sensei_pause()
 
