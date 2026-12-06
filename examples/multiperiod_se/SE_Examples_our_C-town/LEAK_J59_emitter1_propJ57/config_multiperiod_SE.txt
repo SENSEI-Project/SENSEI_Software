@@ -1,0 +1,19 @@
+LANGUAGE (ENG/ESP); ESP
+----------------------------------------
+PATH; SE_Examples_our_C-town
+----------------------------------------
+info_File; our_C-town.inp
+dm_File; LEAK_J59_emitter1/dm_our_C-town.csv
+wlm_File; LEAK_J59_emitter1/wlm_our_C-town.csv
+pm_File; LEAK_J59_emitter1/pm_our_C-town.csv
+fm_File; LEAK_J59_emitter1/fm_our_C-town.csv
+fm_avg_File; -
+----------------------------------------
+epsilon; -
+max_it; -
+tol; -
+lambda_init; -
+max_attempts; -
+emitter_ID; J57
+emitter_coef; 1.300311
+period_to_add_emitter; 7

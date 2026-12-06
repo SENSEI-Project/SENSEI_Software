@@ -37,6 +37,8 @@ int main() {
     read_config_file_multiperiod_SE(config_File, &base_Path, &info_File, &dm_File, 
         &wlm_File, &pm_File, &fm_File, &fm_avg_File, &epsilon, &max_it, &tol, &lambda_init, 
         &max_attempts, &emitter_ID, &emitter_coef, &period_to_add_emitter, &lang);
+    max_attempts = sensei_env_int("SENSEI_LM_MAXATT", max_attempts);  /* [v3b] */
+    max_it = sensei_env_int("SENSEI_LM_MAXIT", max_it);              /* [v3b] */
 
     
     printf("%s", messages[MSG_WELCOME_MULTIPERIOD_SE][lang]);  // Mensaje de bienvenida a la terminal
@@ -176,6 +178,7 @@ int main() {
         // Asociar índice al ID del nodo con el emisor
         // (si se ha añadido la opción de activar emisor en un instante dado)
         error = EN_getnodeindex(ph, emitter_ID, &emitter_index);
+        sensei_emitter_idx = emitter_index;  /* [v6c] */
         if (error){
             char msg[256];
             EN_geterror(error, msg, 255);
@@ -719,6 +722,8 @@ int main() {
 
         
         //Simulación hidráulica (prolongada durante un periodo) para la configuración de arranque
+        void* sensei_ctrl_blob = sensei_lm_statefix() ? sensei_ctrl_save(&Controls_Links_Summary) : NULL;  /* [v3b] */
+        sensei_trace_ctx("base");  /* [v2a] */
         gx = run_single_period_simulation(patternStep, hydStep, nJ, nR, nT, nJ_Dem, nDM, nWLM, nPM, 
             nFM, nFM_avg, m, m_aug, wlm_positions, pm_positions, fm_positions, fm_avg_positions, 
             ind_J_Dem, nCtrl_01, nCtrl_23, nPI, nPU, t, 1, Controls_01, Controls_23, 
@@ -745,6 +750,7 @@ int main() {
                 cholmod_free_sparse(&J, &c);
                 J = NULL;  
             }
+            sensei_trace_ctx("J it=%d", it + 1);  /* [v2a] */
             J = compute_Jacobian_multiperiod_SE(num_unknowns, patternStep, hydStep, epsilon, 
                 nDM, nWLM, nPM, nFM, nFM_avg, wlm_positions, pm_positions, fm_positions, 
                 fm_avg_positions, nJ, nR, nT, m, m_aug, nJ_Dem, ind_J_Dem, min_tank_levels, 
@@ -789,6 +795,7 @@ int main() {
                 // EN_saveinpfile(ph, "PROVISIONAL.inp");
 
                 //Simulamos para las variables provisionales
+                sensei_trace_ctx("trial it=%d att=%d", it + 1, attempt + 1);  /* [v2a] */
                 gx_prov = run_single_period_simulation(patternStep, hydStep, nJ, nR, nT, nJ_Dem, 
                 nDM, nWLM, nPM, nFM, nFM_avg, m, m_aug, wlm_positions, pm_positions, fm_positions, 
                 fm_avg_positions, ind_J_Dem, nCtrl_01, nCtrl_23, nPI, nPU, t, 1, 
@@ -872,10 +879,27 @@ int main() {
                 // print_memory_usage();
         }
 
+        if (sensei_ctrl_blob != NULL) {  /* [v3b] estado final desde la solucion ACEPTADA */
+            sensei_ctrl_restore(&Controls_Links_Summary, sensei_ctrl_blob);
+            sensei_ctrl_blob = NULL;
+            edit_ph_provisional_variables_multiperiod_SE(nJ_Dem, nT, nJ, nR, ind_J_Dem, Current_Vars, ph);
+            sensei_trace_ctx("final");
+            double* gx_fin = run_single_period_simulation(patternStep, hydStep, nJ, nR, nT, nJ_Dem, nDM, nWLM, nPM, 
+                nFM, nFM_avg, m, m_aug, wlm_positions, pm_positions, fm_positions, fm_avg_positions, 
+                ind_J_Dem, nCtrl_01, nCtrl_23, nPI, nPU, t, 1, Controls_01, Controls_23, 
+                &Controls_Links_Summary, ph, lang);
+            double dmax = 0;
+            for (int k = 0; k < m_aug; k++) if (fabs(gx_fin[k] - gx[k]) > dmax) dmax = fabs(gx_fin[k] - gx[k]);
+            fprintf(stderr, "[v3b] periodo %d: resimulacion de la solucion aceptada, max|g - g_aceptada| = %.3g\n", t, dmax);
+            free(gx_fin);
+        }
         //Estado de los elementos de control al final de la iteración
         get_status(Controls_01, Controls_23, &Controls_Links_Summary, ph);
         //Propagamos la incertidumbre, guardamos la información del ajuste del periodo e
         //imprimimos resultados sobre el ajuste
+        fprintf(stderr, "[v6c] periodo %d: SWSE final %.6f", t, SWSE);  /* [v6c] */
+        if (add_emitter && t >= period_to_add_emitter) fprintf(stderr, " | fuga en %s: %.6f", emitter_ID, sensei_leak_inst);
+        fprintf(stderr, "\n");
         end_iteration_and_print_results(t, nJ, nR, nT, nDM, nPM, nFM, nFM_avg, num_unknowns, 
             m, m_aug, ind_J_Dem, pm_positions, fm_positions, fm_avg_positions, z_t, SWSE, weights_vector_t, demands_fitted_last_period,
             init_tank_levels_new_period, gx, estimated_values, posterior_CV, normalized_residuals, 

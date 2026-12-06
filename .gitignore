@@ -6,6 +6,7 @@
 src/libs/
 src/include/epanet2*.h
 src/include/types.h
+src/include/suitesparse/
 
 # Build outputs
 src/bin/

@@ -40,6 +40,8 @@ int main() {
         &patterns_File, &wlm_File, &pm_File, &fm_File, &fm_avg_File, &clusters_pipes_File, 
         &common_HW_File, &common_DW_File, &main_pipes_File, &options_File, &epsilon, &lambda_init, 
         &max_loops, &max_it, &max_attempts, &tol, &lang);
+    max_it = sensei_env_int("SENSEI_CAL_MAXIT", max_it);              /* [v4b] */
+    max_attempts = sensei_env_int("SENSEI_CAL_MAXATT", max_attempts);  /* [v4b] */
 
     printf("%s", messages[MSG_WELCOME_CALIBRATION][lang]);  // Mensaje de bienvenida a la terminal
     
@@ -175,6 +177,11 @@ int main() {
     int** CM = NULL; //Matriz binaria con la información de qué variables optimizamos en cada etapa de la calibración
     
     int num_stages = read_options_variables(&Opt, options_File, &CM, lang); //número de etapas del proceso de calibración
+    if (sensei_cal_patsep()) for (int s = 0; s < num_stages; s++) if (CM[s][0] == 1 && CM[s][1] == 1) {  /* [v5a] */
+        fprintf(stderr, "[v5a] ERROR: la etapa %d suelta a la vez patrones y demandas base (SENSEI_CAL_PATSEP=1); ponlos en etapas distintas\n", s + 1);
+        printf("ERROR: la etapa %d suelta a la vez patrones y demandas base (SENSEI_CAL_PATSEP=1)\n", s + 1);
+        exit(EXIT_FAILURE);
+    }
     //(Número de grupos de variables definidos)
 
     int mod_MP = check_roughness_options_set_mod_MP(Opt, clusters_pipes_File, 
@@ -770,6 +777,11 @@ int main() {
     //provisionales tras resolver la ecuación de Levenberg-Marquardt
     define_provisional_variables_calibration(&Prov_Vars, Opt, nDemPat, T, nJ_Dem, nPumpCurves, 
         nV, nCP, mod_MP, nMP, nPI, nT);
+    sensei_bddma_init(nJ_Dem, ind_J_Dem, nDemPat, ph);  /* [v5b] antes de la semilla */
+    Calib_Variables sensei_seed = {0};  /* [v4c] semilla del prior */
+    if (sensei_cal_prior())
+        sensei_seed = sensei_cal_seed(Current_Vars, Opt, T, nDemPat, nJ_Dem, nPumpCurves, nV, nPI, nMP,
+            mod_MP, nCP, nT, ind_J_Dem, ph);
 
     if (num_stages == 1){ //Si toda la calibración se reduce a 1 etapa, no hay que recorrer el "bucle" max_loops veces
         max_it = max_loops; //Forzamos tantas iteraciones como veces íbamos a recorrer el bucle
@@ -792,6 +804,10 @@ int main() {
     snprintf(latest_improv_File, total_len, "%s/%s%s", base_Path, preffix, slash + 1);
 
 
+    if (sensei_cal_patproj() && Opt.mod_patterns == 1 && sensei_cal_patnorm()) {  /* [v5a] media 1 desde el principio */
+        fprintf(stderr, "[v5a] normalizacion inicial de los patrones (q no cambia)\n");
+        sensei_cal_patnorm_apply(T, nDemPat, nJ_Dem, ind_J_Dem, &Current_Vars, Opt, ph, lang);
+    }
     //Creamos copia del info_File, y será éste el que usemos para cambiar valores y simular durante todo el proceso
     EN_saveinpfile(ph, intermediate_File); 
 
@@ -1086,8 +1102,12 @@ int main() {
                     }
                     
                     //Resolvemos (J^t*W*J + lambda*D^t*D)*Delta_x = (J^t*W)*(z-g(x))
+                    if (sensei_cal_prior())  /* [v4c] */
+                        sensei_prior_prepare(CM[stage], T, nDemPat, nJ_Dem, nPumpCurves, nV, nPI, nMP, mod_MP,
+                            nCP, nT, Current_Vars, sensei_seed, num_unknowns, SWSE);
                     delta_x = solve_Levenberg_Marquardt_equation(num_unknowns, J, sqrt_W_matrix, 
                         sqrt_weighted_residuals, lambda, scale, &c, lang);       
+                    sensei_prior_clear();  /* [v4c] */
 
                     //Trasladamos el incremento Delta_x a la estructura de variables provisionales
                     compute_provisional_variables_calibration(omega, num_unknowns, delta_x, stage, 
@@ -1118,18 +1138,37 @@ int main() {
                         nWLM, nPM, nFM, nFM_avg, lang);
 
                     
-                    if (SWSE_prov < SWSE){ //Si mejoramos...
+                    double sensei_pen_old = 0, sensei_pen_new = 0;  /* [v4c] */
+                    if (sensei_cal_prior()) {
+                        sensei_pen_old = sensei_prior_eval(CM[stage], T, nDemPat, nJ_Dem, nPumpCurves, nV, nPI, nMP,
+                            mod_MP, nCP, nT, Current_Vars, sensei_seed, NULL, NULL, NULL);
+                        sensei_pen_new = sensei_prior_eval(CM[stage], T, nDemPat, nJ_Dem, nPumpCurves, nV, nPI, nMP,
+                            mod_MP, nCP, nT, Prov_Vars, sensei_seed, NULL, NULL, NULL);
+                        fprintf(stderr, "[v4c] etapa %d it %d intento %d: datos %.3f -> %.3f | prior %.3f -> %.3f | total %.3f -> %.3f\n",
+                            stage + 1, it + 1, attempt + 1, SWSE, SWSE_prov, sensei_pen_old, sensei_pen_new,
+                            SWSE + sensei_pen_old, SWSE_prov + sensei_pen_new);
+                    }
+                    if (SWSE_prov + sensei_pen_new < SWSE + sensei_pen_old){ //Si mejoramos...  [v4c]
                         printf("%s", messages[MSG_DESCENT_DIRECTION_UPDATE][lang]);
                         
                         //Consolidamos los valores (hasta ahora provisionales) en Current_Vars
                         update_current_variables_with_provisional_variables_calibration(stage, CM, 
                             T, nDemPat, nJ_Dem, nPumpCurves, nSetCtrls, nPI, nV, nCP, nMP, 
                             mod_MP, nT, Clusters_Pipes_Info, &Current_Vars, Prov_Vars, ph);
+                        if (CM[stage][0] == 1 && sensei_cal_patnorm())  /* [v4a] */
+                            sensei_cal_patnorm_apply(T, nDemPat, nJ_Dem, ind_J_Dem, &Current_Vars, Opt, ph, lang);
 
                         //Calculamos tasa de cambio entre g(x_prov) (nueva) y g(x) (anterior)
                         conv_rate = compute_convergence_rate(T, m, gx_prov, gx);
                         printf(messages[MSG_CONV_RATE_SIMPLE][lang], conv_rate);
-                        if (conv_rate < tol){ //Comparación con la tolerancia
+                        int sensei_conv = (conv_rate < tol);  /* [v4b] */
+                        if (sensei_cal_lmfix()) {
+                            double sensei_rel = ((SWSE + sensei_pen_old) - (SWSE_prov + sensei_pen_new)) / (SWSE + sensei_pen_old);  /* [v4c] objetivo total */
+                            sensei_conv = (sensei_rel < sensei_cal_reltol() && lambda <= lambda_init);
+                            fprintf(stderr, "[v4b] etapa %d it %d: paso aceptado, mejora rel %.3g, lambda %.3g, tasa g %.3g -> %s\n",
+                                stage + 1, it + 1, sensei_rel, lambda, conv_rate, sensei_conv ? "CONVERGE" : "sigue");
+                        }
+                        if (sensei_conv){ //Comparación con la tolerancia  [v4b]
                             convergence_in_stage = 1;
                         }
                         
@@ -1204,6 +1243,13 @@ int main() {
     char* solution_File = (char*)malloc(total_len);  //Nombre del .inp donde guardamos el modelo calibrado
     snprintf(solution_File, total_len, "%.*s_calibrated_model_%s", (int)base_len, info_File, timestamp);
 
+    if (sensei_cal_statefix()) {  /* [v4a] modelo final = ultima solucion ACEPTADA */
+        edit_ph_all_current_variables(intermediate_File, rpt_File, binary_File,
+            nPumpCurves, Current_Vars.xPumpCurves, Current_Vars.yPumpCurves,
+            pumpCurveIndices, nPI, nPU, nV, nMP, mod_MP, indMP, nJ, nR, nT, nJ_Dem,
+            ind_J_Dem, nDemPat, T, nSetCtrls, Current_Vars, Opt, Setting_Controls_Info, ph, lang);
+        fprintf(stderr, "[v4a] modelo calibrado reimpuesto desde la ultima solucion aceptada\n");
+    }
     EN_saveinpfile(ph, solution_File);
 
     printf(messages[MSG_SOLUTION_SAVED][lang], solution_File);
@@ -1273,8 +1319,12 @@ int main() {
     //que hemos modificado a lo largo de la calibración
     double* posterior_sd = (double*)malloc(num_unknowns*sizeof(double)); 
 
+    if (sensei_cal_prior())  /* [v4c] prior sobre todos los parametros calibrados (CM[0] = union) */
+        sensei_prior_prepare(CM[0], T, nDemPat, nJ_Dem, nPumpCurves, nV, nPI, nMP, mod_MP,
+            nCP, nT, Current_Vars, sensei_seed, num_unknowns, SWSE);
     uncertainty_propagation_calibration(num_unknowns, T, nFM, nFM_avg, m, gx, z, 
         posterior_sd, weights_vector, sqrt_W_matrix, R_matrix, J, &c, lang);
+    sensei_prior_clear();  /* [v4c] */
 
     printf("%s", messages[MSG_UNCERTAINTY_PROPAGATION_DONE][lang]);
 

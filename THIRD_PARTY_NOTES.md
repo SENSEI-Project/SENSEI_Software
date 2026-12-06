@@ -8,8 +8,9 @@ by its own terms, and users are responsible for complying with them.
 its source tree.** EPANET and SuiteSparse are downloaded by the user before
 building; `src/DEPENDENCIES.md` says what and from where. The only place a
 third-party binary appears is inside the prebuilt executable archives
-(`Calibration.zip`, `Multiperiod_SE.zip`, `Snapshot_SE.zip`), which bundle the
-runtime DLLs needed to run them.
+(`Calibration.zip`, `Multiperiod_SE.zip`, `Snapshot_SE.zip`) and the
+reproduction package (`SENSEI_reproduce.zip`), which bundle the runtime DLLs
+needed to run them.
 
 This file supersedes an earlier, generic version that named no component.
 
@@ -58,7 +59,9 @@ easy to miss, not because we have determined that a problem exists.
 ## OpenBLAS
 
 CHOLMOD is built against OpenBLAS in the reference toolchain
-(<https://github.com/OpenMathLib/OpenBLAS>), BSD 3-Clause.
+(<https://github.com/OpenMathLib/OpenBLAS>), BSD 3-Clause. The reproduction
+package fixes its computational kernel (`OPENBLAS_CORETYPE=Nehalem`) so that
+results do not depend on the processor; see `PROVENANCE.md`.
 
 ## MinGW-w64 runtime
 

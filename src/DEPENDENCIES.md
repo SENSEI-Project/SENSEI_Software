@@ -30,15 +30,14 @@ tag (see the next section for why that tag):
 | `epanet2_2.h` | `src/include/` |
 | `epanet2_enums.h` | `src/include/` |
 
-You also need a compiled library to link against — on Windows an import
-library `epanet2.lib` plus the matching `epanet2.dll`, on Linux or macOS the
-shared object. Either build EPANET from that repository following its own
-instructions, or take a prebuilt release from its Releases page.
+You also need the compiled library, `epanet2.dll`. MinGW links directly
+against the DLL, so no import library is needed. To reproduce the paper, use
+the fork's DLL distributed with the executables (see "The one thing you
+should know" below), not an upstream build.
 
 | File | Put it in |
 |---|---|
-| `epanet2.lib` (Windows import library) | `src/libs/` |
-| `epanet2.dll` (Windows runtime) | `src/libs/`, and beside the executables |
+| `epanet2.dll` | `src/libs/`, and beside the executables |
 
 You will have to create `src/libs/` — it does not exist in this repository and
 is listed in `.gitignore`.
@@ -123,42 +122,35 @@ and links against `cholmod`, `amd`, `camd`, `colamd`, `ccolamd` and
 `suitesparseconfig`. CHOLMOD pulls in a BLAS; the reference toolchain uses
 OpenBLAS.
 
-### What to install
+### Exact versions used for the paper
 
-The sane route is your platform's package, not a source build.
+The DLLs distributed with the executables are **CHOLMOD 5.3.0** and
+**SuiteSparse_config 7.8.3**, as read from the version functions inside the
+binaries. They were built by MSYS2 with GCC 14.2.0, and MSYS2 no longer
+offers them. To reproduce the paper, build against those same DLLs:
 
-**Windows (MSYS2, the reference platform)** — from the *MSYS2 MinGW 64-bit*
-shell:
+| File | Where from | Put it in |
+|---|---|---|
+| `libcholmod.dll`, `libamd.dll`, `libcamd.dll`, `libcolamd.dll`, `libccolamd.dll`, `libsuitesparseconfig.dll` | the distributed executable archives | `src/libs/` |
+| `cholmod.h`, `SuiteSparse_config.h` | tag **v7.8.3** of <https://github.com/DrTimothyAldenDavis/SuiteSparse> (`CHOLMOD/Include/cholmod.h`, `SuiteSparse_config/SuiteSparse_config.h`) | `src/include/suitesparse/` |
 
-```bash
-pacman -S --needed mingw-w64-x86_64-suitesparse
+Checksums of the two headers used for the version 2 build:
+
+```
+e9b256fbb5e150ea9115e61efd2f056d353a05392c1679fdd07bc738a23283c7  cholmod.h
+ef0cc7caf13b1f82ae6543c75e57d6925666b77aeb82a5b838b63ac8e1eb979b  SuiteSparse_config.h
 ```
 
-That single package supplies all six libraries and pulls OpenBLAS with it.
-Headers land in `/mingw64/include/suitesparse/`, libraries in
-`/mingw64/lib/`, DLLs in `/mingw64/bin/`. No `-I` or `-L` flag is needed for
-them: the compiler finds them on its default paths.
+At run time the programs also need OpenBLAS and the GCC runtime DLLs, which
+are distributed beside the executables as well (`build/BUILD.md` §4).
 
-**Debian / Ubuntu**
+### Any other SuiteSparse
 
-```bash
-sudo apt install libsuitesparse-dev libopenblas-dev
-```
-
-**Fedora**
-
-```bash
-sudo dnf install suitesparse-devel openblas-devel
-```
-
-**macOS**
-
-```bash
-brew install suitesparse openblas
-```
-
-**From source**, if you must:
-<https://github.com/DrTimothyAldenDavis/SuiteSparse>
+A current SuiteSparse, such as MSYS2's `mingw-w64-x86_64-suitesparse`, also
+builds and runs SENSEI.
+Its numbers will agree with the paper's to rounding in state estimation. The
+calibration, however, will in general reach a different local optimum,
+because it is sensitive to floating-point rounding (`build/BUILD.md` §5).
 
 ### Licensing — worth a look before you redistribute
 
@@ -176,7 +168,9 @@ attach to the SuiteSparse build you linked against. See
 
 ## 3. Compiler and toolchain
 
-GCC 14.2.0 or later, C17. On Windows, MSYS2 MinGW-w64 x86_64:
+GCC 14.2.0 or later, MSYS2 MinGW-w64 x86_64. Version 2 was built with GCC
+16.2.0 and `-g -std=gnu17 -march=nocona -mtune=generic`, with no
+optimisation:
 
 ```bash
 pacman -S --needed mingw-w64-x86_64-gcc make
@@ -191,8 +185,11 @@ src/
 ├── core/            (in this repository)
 ├── include/         functions_SENSEI.h, messages_SENSEI.h   (in this repository)
 │                    epanet2_2.h, epanet2_enums.h            <-- YOU ADD THESE
+│                    suitesparse/cholmod.h,
+│                    suitesparse/SuiteSparse_config.h        <-- YOU ADD THESE
 ├── libs/                                                    <-- YOU CREATE THIS
-│                    epanet2.lib, epanet2.dll                <-- YOU ADD THESE
+│                    epanet2.dll and the six SuiteSparse
+│                    DLLs listed in section 2                <-- YOU ADD THESE
 ├── calibration/     (in this repository)
 ├── multiperiod_se/  (in this repository)
 ├── snapshot_se/     (in this repository)
@@ -200,7 +197,6 @@ src/
 └── tools/           (in this repository)
 ```
 
-SuiteSparse needs nothing copied into the tree: the compiler finds it on its
-default include and library paths once the package is installed.
+`src/libs/` and the added headers are listed in `.gitignore`.
 
 Then go to `build/BUILD.md`.

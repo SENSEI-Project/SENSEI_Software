@@ -11,8 +11,11 @@ int main() {
     //con CV = 2%, presiones en 13 nodos con CV = 1% y flujos en la entrada a
     //cada DMA con CV = 2%
 
-    char* path = "SE_Examples_our_C-town"; //Ruta (subcarpeta)
-    char* base_info_File = "our_C-town.inp"; //Archivo .inp sobre el que generar las medidas
+    const char* path = getenv("SENSEI_GEN_PATH");  /* [v6b] */
+    if (!(path && *path)) path = "SE_Examples_our_C-town"; //Ruta (subcarpeta)
+    const char* base_info_File = getenv("SENSEI_GEN_INP");  /* [v6b] */
+    if (!(base_info_File && *base_info_File)) base_info_File = "our_C-town.inp"; //Archivo .inp sobre el que generar las medidas
+    fprintf(stderr, "[v6b] red: %s/%s\n", path, base_info_File);
 
     char info_File[256];  
     snprintf(info_File, sizeof(info_File), "%s/%s", path, base_info_File);
