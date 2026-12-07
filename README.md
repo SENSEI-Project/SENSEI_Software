@@ -31,6 +31,10 @@ The same guides are included in each tool's ZIP.
 
 ---
 
+## What is new in version 2.0.2
+
+The reproduction package and `examples/README.md` now refer to the tables and figures of the main text by the numbers they have in the submitted paper: the hourly objective is Table 1, the leak candidates Table 2 and the residual histograms Fig. 2 (earlier releases used the numbering of a longer draft). The two result files are renamed accordingly, `Table1_hourly_objective.csv` and `Table2_candidates.csv`. Nothing else changes.
+
 ## What is new in version 2.0.1
 
 The reproduction package now also draws the result figures of the paper and its Supplemental Materials (Fig. 2 and Figs. S3–S7) and recomputes the numbers quoted in the text, as step 6 of `run_all.py` (`make_figures.py`), and compares the data behind them with the deposited reference. The executables, inputs and numerical results are those of version 2.0.0, unchanged.
@@ -64,7 +68,7 @@ Two kinds of DOI exist, and they are not interchangeable:
 | **Concept DOI**: [10.5281/zenodo.23087359](https://doi.org/10.5281/zenodo.23087359) | Always the **latest** archived version | Citing SENSEI as a tool, in general |
 | **Version DOI**: one per release, e.g. [10.5281/zenodo.23848859](https://doi.org/10.5281/zenodo.23848859) for `v1.2.0` | One **specific** release | Reporting results that must be reproducible against an exact build |
 
-The version DOI of each release is listed on its Zenodo record. The results of the JWRPM paper correspond to **v2.0.1**, whose executables and numerical results are those of v2.0.0 and which adds the regeneration of the figures.
+The version DOI of each release is listed on its Zenodo record. The results of the JWRPM paper correspond to **v2.0.2**, whose executables and numerical results are those of v2.0.0; v2.0.1 added the regeneration of the figures and v2.0.2 aligns the table and figure numbers with the paper.
 
 ---
 
@@ -197,7 +201,7 @@ If you use this software (executables, configurations, examples or derived workf
 ### Software
 
 Mínguez, R., Peñas, C., Martínez Alzamora, F., and Montalvo, I. (2026).
-**SENSEI: software for model calibration and state estimation in water distribution networks** (Version 2.0.1) [Computer software]. Zenodo.
+**SENSEI: software for model calibration and state estimation in water distribution networks** (Version 2.0.2) [Computer software]. Zenodo.
 https://doi.org/10.5281/zenodo.23087359
 
 ```bibtex
@@ -205,7 +209,7 @@ https://doi.org/10.5281/zenodo.23087359
   title     = {{SENSEI}: software for model calibration and state estimation in water distribution networks},
   author    = {M{\'i}nguez, Roberto and Pe{\~n}as, Carlos and Mart{\'i}nez Alzamora, Fernando and Montalvo, Idel},
   year      = {2026},
-  version   = {2.0.1},
+  version   = {2.0.2},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.23087359},
   url       = {https://doi.org/10.5281/zenodo.23087359}

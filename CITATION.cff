@@ -14,9 +14,10 @@ abstract: >-
   estimates DMA demand volumes and mean-preserving patterns with prior
   information and variance-component estimation. It includes the C sources,
   the executables, the example datasets with reference outputs and a package
-  that reproduces every result of the paper. Version 2.0.1 adds to that
-  package the regeneration of the paper's result figures.
-version: 2.0.1
+  that reproduces every result of the paper. Version 2.0.1 added to that
+  package the regeneration of the paper's result figures, and version 2.0.2
+  aligns its table and figure numbers with the submitted paper.
+version: 2.0.2
 date-released: 2026-12-07
 license: MIT
 repository-code: "https://github.com/SENSEI-Project/SENSEI_Software"
@@ -27,7 +28,7 @@ identifiers:
     description: "Concept DOI: always resolves to the latest archived version"
   - type: doi
     value: 10.5281/zenodo.24907201
-    description: "Version DOI of release v2.0.0 (same executables and numerical results as v2.0.1)"
+    description: "Version DOI of release v2.0.0 (same executables and numerical results as v2.0.2)"
   - type: doi
     value: 10.5281/zenodo.23848859
     description: "Version DOI of release v1.2.0 (methodology of version 1)"
