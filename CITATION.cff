@@ -8,15 +8,16 @@ abstract: >-
   pseudo-dynamic (multiperiod) state estimation and snapshot state estimation.
   All solve the same weighted least-squares problem under different partitions
   of the unknowns, using EPANET as the hydraulic oracle, and return posterior
-  standard deviations and normalised residuals. Version 2.0.0 contains the
+  standard deviations and normalised residuals. Version 2 contains the
   methodology of the companion JWRPM paper: a robust finite-difference
   Jacobian for multiperiod state estimation, and a calibration that
   estimates DMA demand volumes and mean-preserving patterns with prior
   information and variance-component estimation. It includes the C sources,
   the executables, the example datasets with reference outputs and a package
-  that reproduces every result of the paper.
-version: 2.0.0
-date-released: 2026-12-06
+  that reproduces every result of the paper. Version 2.0.1 adds to that
+  package the regeneration of the paper's result figures.
+version: 2.0.1
+date-released: 2026-12-07
 license: MIT
 repository-code: "https://github.com/SENSEI-Project/SENSEI_Software"
 doi: 10.5281/zenodo.23087359
@@ -24,6 +25,9 @@ identifiers:
   - type: doi
     value: 10.5281/zenodo.23087359
     description: "Concept DOI: always resolves to the latest archived version"
+  - type: doi
+    value: 10.5281/zenodo.24907201
+    description: "Version DOI of release v2.0.0 (same executables and numerical results as v2.0.1)"
   - type: doi
     value: 10.5281/zenodo.23848859
     description: "Version DOI of release v1.2.0 (methodology of version 1)"

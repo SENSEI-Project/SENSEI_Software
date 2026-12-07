@@ -1,7 +1,7 @@
 # Provenance and reproducibility
 
 *Which code produced which result, and how that was verified. Last updated
-6 December 2026, for release v2.0.0.*
+7 December 2026, for release v2.0.1.*
 
 This file answers one question: can the published numbers be obtained from
 this repository? For version 2.0.0 the answer is yes, and the chain
@@ -51,6 +51,27 @@ SHA-256:
 | `Snapshot_SE_SENSEI.exe` | `87b0de7d…` |
 
 The 13 runtime DLLs are byte-identical to those of version 1.
+
+## The figures (release v2.0.1)
+
+Release v2.0.1 changes only the reproduction package: the executables, the
+inputs and every numerical result in `expected\` are those of v2.0.0. It adds
+step 6 to `run_all.py`, which runs `make_figures.py` on the results of steps
+1–3 and draws the result figures of the paper and its Supplemental Materials
+(Fig. 2 and Figs. S3–S7), together with the numbers quoted in the text that
+are not in a table (residual counts, leak fractions). These are the scripts
+that produced the published figures, merged into one file that reads the
+results folder instead of `expected\`; run on `expected\`, it gives the
+published figures pixel for pixel and the same fit statistics.
+
+Figs. S3–S6 simulate the calibrated model with the EPANET 2.2 engine bundled
+in WNTR (not with the SENSEI fork).
+`expected\6_figures` holds the reference figures and the data behind them,
+drawn on the authors' computer; step 7 compares the data (not the image
+bytes, which depend on the versions of matplotlib and of the fonts) within
+10⁻³. Drawn on Linux from the same results, four of the five data files were
+byte-identical, and in `calibration_fit_series.csv` 52 of the 2,856 simulated
+values differed by at most two units in the fourth decimal.
 
 ## Toolchain
 

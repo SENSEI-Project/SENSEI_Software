@@ -17,7 +17,7 @@ SENSEI provides **three Windows tools** for **model calibration** and **state es
 
 All three solve the same weighted least-squares problem under different partitions of the unknowns, use EPANET as the hydraulic oracle, and return posterior standard deviations and normalised residuals.
 
-The repository also contains the C sources, the example datasets with reference outputs, and a self-contained package that regenerates every numerical result of the companion paper (see **Reproducing the paper results**).
+The repository also contains the C sources, the example datasets with reference outputs, and a self-contained package that regenerates every numerical result and every result figure of the companion paper (see **Reproducing the paper results**).
 
 The user guides are the **authoritative reference** for inputs, configuration and outputs. Each tool has a guide in English and one in Spanish:
 
@@ -30,6 +30,10 @@ The user guides are the **authoritative reference** for inputs, configuration an
 The same guides are included in each tool's ZIP.
 
 ---
+
+## What is new in version 2.0.1
+
+The reproduction package now also draws the result figures of the paper and its Supplemental Materials (Fig. 2 and Figs. S3–S7) and recomputes the numbers quoted in the text, as step 6 of `run_all.py` (`make_figures.py`), and compares the data behind them with the deposited reference. The executables, inputs and numerical results are those of version 2.0.0, unchanged.
 
 ## What is new in version 2.0.0
 
@@ -60,7 +64,7 @@ Two kinds of DOI exist, and they are not interchangeable:
 | **Concept DOI**: [10.5281/zenodo.23087359](https://doi.org/10.5281/zenodo.23087359) | Always the **latest** archived version | Citing SENSEI as a tool, in general |
 | **Version DOI**: one per release, e.g. [10.5281/zenodo.23848859](https://doi.org/10.5281/zenodo.23848859) for `v1.2.0` | One **specific** release | Reporting results that must be reproducible against an exact build |
 
-The version DOI of each release is listed on its Zenodo record. The results of the JWRPM paper correspond to **v2.0.0**.
+The version DOI of each release is listed on its Zenodo record. The results of the JWRPM paper correspond to **v2.0.1**, whose executables and numerical results are those of v2.0.0 and which adds the regeneration of the figures.
 
 ---
 
@@ -117,13 +121,14 @@ After extracting a tool's ZIP you will find the executable(s), the `.dll` depend
 
 ## Reproducing the paper results
 
-`SENSEI_reproduce.zip` regenerates every numerical result of the paper and its Supplemental Materials from the deposited inputs:
+`SENSEI_reproduce.zip` regenerates every numerical result and every result figure of the paper and its Supplemental Materials from the deposited inputs:
 
-1. Extract it anywhere on a Windows 10/11 computer.
-2. Run `python run_all.py` (Python 3.6 or later, standard library only).
-3. After 1.5–2 hours the script compares its results with the deposited reference (`expected\`) and writes `results\comparison_report.txt`.
+1. If Python 3.12 or 3.13 is not installed, install Python 3.12 from https://www.python.org/downloads/windows/ (64-bit installer), ticking **"Add python.exe to PATH"** in its first screen.
+2. Extract the ZIP into a local folder (not one synchronised with a cloud service) on a Windows 10/11, 64-bit computer.
+3. Double-click `run_all.bat`. It creates a private Python environment in the package folder, installs there the tested versions of the packages needed for the figures, and runs `run_all.py`.
+4. After 1.5–2 hours the script compares its results with the deposited reference (`expected\`) and writes `results\comparison_report.txt`.
 
-The script runs the calibration of C-Town, generates the scenario measurements, runs the multi-period state estimation, the leak screening with the emitter-coefficient search, and the toy networks. `ALL RESULTS REPRODUCED` means that every compared file is byte-identical to the reference or has exactly the same numbers. `README_run_all.md`, inside the package, maps each step to the paper's tables.
+The script runs the calibration of C-Town, generates the scenario measurements, runs the multi-period state estimation, the leak screening with the emitter-coefficient search and the toy networks, and draws the figures. `ALL RESULTS REPRODUCED` means that every compared file is byte-identical to the reference or has exactly the same numbers (the data behind the figures within 10⁻³). `README_run_all.md`, inside the package, maps each step to the paper's tables and figures.
 
 The package fixes the BLAS kernel and the number of threads (`OPENBLAS_CORETYPE=Nehalem`, one thread), because the calibration is sensitive to floating-point rounding: with another BLAS kernel the final objective changes by about 10 %. The state-estimation results do not depend on it in any meaningful way.
 
@@ -192,7 +197,7 @@ If you use this software (executables, configurations, examples or derived workf
 ### Software
 
 Mínguez, R., Peñas, C., Martínez Alzamora, F., and Montalvo, I. (2026).
-**SENSEI: software for model calibration and state estimation in water distribution networks** (Version 2.0.0) [Computer software]. Zenodo.
+**SENSEI: software for model calibration and state estimation in water distribution networks** (Version 2.0.1) [Computer software]. Zenodo.
 https://doi.org/10.5281/zenodo.23087359
 
 ```bibtex
@@ -200,7 +205,7 @@ https://doi.org/10.5281/zenodo.23087359
   title     = {{SENSEI}: software for model calibration and state estimation in water distribution networks},
   author    = {M{\'i}nguez, Roberto and Pe{\~n}as, Carlos and Mart{\'i}nez Alzamora, Fernando and Montalvo, Idel},
   year      = {2026},
-  version   = {2.0.0},
+  version   = {2.0.1},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.23087359},
   url       = {https://doi.org/10.5281/zenodo.23087359}
