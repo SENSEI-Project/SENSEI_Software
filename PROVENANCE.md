@@ -1,7 +1,7 @@
 # Provenance and reproducibility
 
 *Which code produced which result, and how that was verified. Last updated
-7 December 2026, for release v2.0.1.*
+7 December 2026, for release v2.0.2.*
 
 This file answers one question: can the published numbers be obtained from
 this repository? For version 2.0.0 the answer is yes, and the chain
@@ -51,6 +51,15 @@ SHA-256:
 | `Snapshot_SE_SENSEI.exe` | `87b0de7d…` |
 
 The 13 runtime DLLs are byte-identical to those of version 1.
+
+## Table and figure numbers (release v2.0.2)
+
+Release v2.0.2 changes only names: the reproduction package and
+`examples/README.md` refer to the main-text tables and figures by their
+numbers in the submitted paper (Table 1, hourly objective; Table 2, leak
+candidates; Fig. 2, residual histograms), and the two result files are
+renamed `Table1_hourly_objective.csv` and `Table2_candidates.csv`. Their
+contents, and every other file, are those of v2.0.1.
 
 ## The figures (release v2.0.1)
 

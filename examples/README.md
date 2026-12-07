@@ -118,13 +118,13 @@ its fault occurs.
 
 | Folder | Scenario | Produces |
 |---|---|---|
-| `NORMAL` | no fault | Table 2 col. "Normal", Fig. 4a |
-| `BIAS_T3` | T3 level sensor biased +0.20 m | Table 2 col. "T3 bias", Fig. 4b, Table S7 |
-| `BIAS_T3_CORREGIDO` | same bias, T3 down-weighted (CV 0.8) | Table 2 col. "T3 corrected" |
-| `PU2_CLOSED` | pump PU2 shut at 7:25, not modelled | Table 2 col. "PU2 shutdown", Table S8 |
-| `LEAK_J59_emitter1` | emitter of coefficient 1.0 at J59 from 7:00 | Table 2 col. "J59 leak", Table S9 |
-| `LEAK_J59_emitter0_1` | the same leak with coefficient 0.1 | Fig. S7 |
-| `LEAK_J59_emitter1_propJ*` | the leak re-estimated with an emitter at each candidate | Table 3 |
+| `NORMAL` | no fault | Table 1 col. "Normal", Fig. 2a |
+| `BIAS_T3` | T3 level sensor biased +0.20 m | Table 1 col. "T3 bias", Fig. 2b, Table S7 |
+| `BIAS_T3_CORREGIDO` | same bias, T3 down-weighted (CV 0.8) | Table 1 col. "T3 corrected" |
+| `PU2_CLOSED` | pump PU2 shut at 7:25, not modelled | Table 1 col. "PU2 shutdown", Table S8 |
+| `LEAK_J59_emitter1` | emitter of coefficient 1.0 at J59 from 7:00 | Table 1 col. "J59 leak", Table S9 |
+| `LEAK_J59_emitter0_1` | the same leak with coefficient 0.1 | Table 1 col. "Small leak", Fig. S7 |
+| `LEAK_J59_emitter1_propJ*` | the leak re-estimated with an emitter at each candidate | Table 2 |
 
 The seven `propJ*` folders hold **outputs only**. Their inputs are those of
 `LEAK_J59_emitter1`, and each folder contains the configuration file that
